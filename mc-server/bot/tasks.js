@@ -183,7 +183,7 @@ module.exports = function createTasks(deps) {
     for (const [ox, oy, oz] of offsets) {
       const targetPos = here.offset(ox, oy, oz)
       const current = bot.blockAt(targetPos)
-      if (!current || (current.name !== 'air' && current.name !== 'cave_air' && current.name !== 'grass')) continue
+      if (!current || (current.name !== 'air' && current.name !== 'cave_air' && current.name !== 'void_air' && current.name !== 'grass')) continue
 
       // Find a solid reference block adjacent to the target to "click on"
       const adj = [[0,-1,0],[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,1,0]]
@@ -232,7 +232,7 @@ module.exports = function createTasks(deps) {
   }
 
   async function taskGatherWood() {
-        const ids = logIds()
+    const ids = logIds()
     const logBlock = bot.findBlock({ matching: ids, maxDistance: 50 })
     if (!logBlock) { return }
     const creative = bot.game?.gameMode === 'creative'
@@ -292,9 +292,11 @@ module.exports = function createTasks(deps) {
   }
 
   async function taskCollectNearby() {
-    const pos = bot.entity.position
+    let pos
+    try { pos = await awaitValidPosition(2000) }
+    catch (e) { log.warn('collect_skip_invalid_position', { reason: e.message }); return }
     const drops = Object.values(bot.entities)
-      .filter(e => e.type === 'object' && e.objectType === 'Item' && e.position.distanceTo(pos) < 25)
+      .filter(e => (e.name === 'item' || (e.type === 'object' && e.objectType === 'Item')) && isValidVec(e.position) && e.position.distanceTo(pos) < 25)
       .sort((a, b) => a.position.distanceTo(pos) - b.position.distanceTo(pos))
       .slice(0, 10)
 
@@ -329,25 +331,40 @@ module.exports = function createTasks(deps) {
     const invSnapshot = bot.inventory.items().map(i => `${i.name}x${i.count}`)
     log.info('craft_start', { item: normalized, before: beforeCount, inventory: invSnapshot })
 
+    function snapshotInvCounts() {
+      const m = new Map()
+      for (const it of bot.inventory.items()) {
+        if (!it?.name) continue
+        m.set(it.name, (m.get(it.name) || 0) + it.count)
+      }
+      return m
+    }
+
+    function anyIngredientConsumed(before, after, craftedName) {
+      for (const [name, cnt] of before.entries()) {
+        if (name === craftedName) continue
+        if ((after.get(name) || 0) < cnt) return true
+      }
+      return false
+    }
+
     // ── 1. Try inventory crafting (recipes that don't need a table) ────────────
     let recipes = bot.recipesFor(itemData.id, null, 1, null)
     if (recipes.length > 0) {
       try {
-        const stickBefore = countItemsByName('stick')
-        const planksBefore = countMaterialFamily('_planks')
+        const invBefore = snapshotInvCounts()
         await safeCraft(bot, recipes[0], 1, null)
         const after = countItemsByName(normalized)
-        const stickAfter = countItemsByName('stick')
-        const planksAfter = countMaterialFamily('_planks')
-        const consumed = (stickAfter < stickBefore) || (planksAfter < planksBefore)
-        if (after > beforeCount && consumed) {
+        const invAfter = snapshotInvCounts()
+        const consumed = anyIngredientConsumed(invBefore, invAfter, normalized)
+        if (after > beforeCount && (consumed || bot.game?.gameMode === 'creative')) {
           safeChat(`Crafted ${itemName}.`)
           log.info('craft_success', { item: normalized, table: false, before: beforeCount, after })
           rememberEvent(memory, 'crafted', { item: itemName })
           return
         }
         if (after > beforeCount && !consumed) {
-          log.error('craft_phantom', { item: normalized, table: false, beforeCount, after, stickBefore, stickAfter, planksBefore, planksAfter })
+          log.error('craft_phantom', { item: normalized, table: false, beforeCount, after })
           phantomCraftBlocklist.set(normalized, Date.now() + PHANTOM_BLOCK_MS)
           safeChat(`Recipe broken for ${itemName}.`)
           return
@@ -404,22 +421,18 @@ module.exports = function createTasks(deps) {
 
     // ── 6. Craft and verify (also detect phantom: success but materials not consumed) ──
     try {
-      const stickBefore = countItemsByName('stick')
-      const planksBefore = countMaterialFamily('_planks')
+      const invBefore = snapshotInvCounts()
       await safeCraft(bot, recipes[0], 1, table)
       const after = countItemsByName(normalized)
-      const stickAfter = countItemsByName('stick')
-      const planksAfter = countMaterialFamily('_planks')
-      const consumed = (stickAfter < stickBefore) || (planksAfter < planksBefore)
+      const invAfter = snapshotInvCounts()
+      const consumed = anyIngredientConsumed(invBefore, invAfter, normalized)
 
-      if (after > beforeCount && consumed) {
+      if (after > beforeCount && (consumed || bot.game?.gameMode === 'creative')) {
         safeChat(`Crafted ${itemName}.`)
-        log.info('craft_success', { item: normalized, table: true, before: beforeCount, after, consumed: { stick: stickBefore - stickAfter, planks: planksBefore - planksAfter } })
+        log.info('craft_success', { item: normalized, table: true, before: beforeCount, after })
         rememberEvent(memory, 'crafted', { item: itemName })
       } else if (after > beforeCount && !consumed) {
-        // Phantom craft: server didn't actually accept the recipe (likely protocol/data version drift)
-        // Don't keep retrying the same item — block for 5 minutes.
-        log.error('craft_phantom', { item: normalized, table: true, beforeCount, after, stickBefore, stickAfter, planksBefore, planksAfter })
+        log.error('craft_phantom', { item: normalized, table: true, beforeCount, after })
         phantomCraftBlocklist.set(normalized, Date.now() + PHANTOM_BLOCK_MS)
         safeChat(`Recipe broken for ${itemName}. Skipping.`)
       } else {
@@ -433,8 +446,23 @@ module.exports = function createTasks(deps) {
   }
 
   async function taskPlaceBlock(blockName) {
-    const normalized = (blockName || '').replace(/ /g, '_').toLowerCase()
+    let normalized = (blockName || '').replace(/ /g, '_').toLowerCase().trim()
     if (!normalized) { safeChat("Place what?"); return }
+
+    // Resolve generic family aliases against items actually in inventory
+    if (!bot.registry.itemsByName[normalized]) {
+      const inv = bot.inventory.items()
+      if (normalized === 'planks' || normalized === 'plank' || normalized === 'wooden_planks' || normalized === 'wood_planks') {
+        const found = inv.find(i => PLANK_NAMES.includes(i.name))
+        if (found) normalized = found.name
+      } else if (normalized === 'log' || normalized === 'logs' || normalized === 'wood') {
+        const found = inv.find(i => LOG_NAMES.includes(i.name))
+        if (found) normalized = found.name
+      } else if (normalized === 'cobble') {
+        normalized = 'cobblestone'
+      }
+    }
+
     if (!bot.registry.itemsByName[normalized]) {
       safeChat(`Don't know what "${blockName}" is.`); return
     }
@@ -444,10 +472,10 @@ module.exports = function createTasks(deps) {
     }
     const ok = await placeFromInventory(normalized)
     if (ok) {
-      safeChat(`Placed ${blockName}.`)
+      safeChat(`Placed ${normalized}.`)
       rememberEvent(memory, 'placed', { block: normalized })
     } else {
-      safeChat(`No good spot to place ${blockName}.`)
+      safeChat(`No good spot to place ${normalized}.`)
     }
   }
 
@@ -541,11 +569,12 @@ module.exports = function createTasks(deps) {
       return
     }
 
-    log.info('eat_start', { food: food.name, hungerBefore: bot.food })
+    const hungerBefore = bot.food
+    log.info('eat_start', { food: food.name, hungerBefore })
     try {
       await safeEquip(bot, food, 'hand')
       await safeConsume(bot)
-      log.info('eat_success', { food: food.name, hungerBefore: bot.food, hungerAfter: bot.food })
+      log.info('eat_success', { food: food.name, hungerBefore, hungerAfter: bot.food })
       safeChat(`Ate ${food.name.replace(/_/g, ' ')}.`)
       rememberEvent(memory, 'ate', { food: food.name })
     } catch (e) {
@@ -557,8 +586,12 @@ module.exports = function createTasks(deps) {
   // ── Tasks: combat / survival ─────────────────────────────────────────────────
 
   async function taskAttackMobs() {
+    if (!bot.entity || !isValidVec(bot.entity.position)) {
+      log.warn('attack_mobs_skip_invalid_position')
+      return
+    }
     const mob = bot.nearestEntity(e =>
-      e.name && HOSTILE_MOB_NAMES.has(e.name) && e.position.distanceTo(bot.entity.position) < 20
+      e.name && HOSTILE_MOB_NAMES.has(e.name) && isValidVec(e.position) && e.position.distanceTo(bot.entity.position) < 20
     )
     if (!mob) { safeChat('No hostile mobs nearby.'); return }
 

@@ -3,7 +3,8 @@
 
 const SCAN_TYPES = [
   'oak_log','birch_log','spruce_log','jungle_log','acacia_log','dark_oak_log','mangrove_log','cherry_log',
-  'sand','gravel','stone','iron_ore','coal_ore','water','crafting_table','chest','dirt','grass_block',
+  'sand','gravel','stone','cobblestone','iron_ore','deepslate_iron_ore','coal_ore','gold_ore','diamond_ore',
+  'water','crafting_table','furnace','chest','dirt','grass_block',
 ]
 
 const HOSTILE_MOB_NAMES = new Set([
@@ -13,45 +14,77 @@ const HOSTILE_MOB_NAMES = new Set([
   'ravager','shulker','zombified_piglin','enderman',
 ])
 
-function buildGroundedState(bot, state, memory, anger = new Map(), perception = null) {
-  const pos = bot.entity.position
+function isValidVec(v) {
+  return v != null &&
+    typeof v.x === 'number' && Number.isFinite(v.x) &&
+    typeof v.y === 'number' && Number.isFinite(v.y) &&
+    typeof v.z === 'number' && Number.isFinite(v.z)
+}
 
-  // REAL inventory — only what bot.inventory.items() returns right now
-  const rawItems = bot.inventory.items()
-  const inventory = rawItems.slice(0, 10).map(i => `${i.name}x${i.count}`)
+function buildGroundedState(bot, state, memory, anger = new Map(), perception = null, runtime = {}) {
+  const rawPos = bot.entity?.position
+  const posValid = isValidVec(rawPos)
+  const pos = posValid ? rawPos : null
+
+  // REAL inventory — aggregated by item name so counts are exact and nothing important is truncated
+  const itemTotals = new Map()
+  const rawItems = bot.inventory?.items ? bot.inventory.items() : []
+  for (const item of rawItems) {
+    if (!item?.name || !item.count) continue
+    itemTotals.set(item.name, (itemTotals.get(item.name) || 0) + item.count)
+  }
+  const inventory = Array.from(itemTotals.entries())
+    .slice(0, 30)
+    .map(([name, count]) => `${name}x${count}`)
 
   // REAL nearby blocks — only what bot.findBlock() can confirm
   const nearbyBlocks = []
-  for (const typeName of SCAN_TYPES) {
-    const id = bot.registry.blocksByName[typeName]?.id
-    if (!id) continue
-    const block = bot.findBlock({ matching: [id], maxDistance: 20 })
-    if (block) {
-      nearbyBlocks.push({
-        type: typeName,
-        dist: Math.floor(block.position.distanceTo(pos)),
-      })
+  if (pos && bot.registry?.blocksByName && typeof bot.findBlock === 'function') {
+    for (const typeName of SCAN_TYPES) {
+      const id = bot.registry.blocksByName[typeName]?.id
+      if (!id) continue
+      const block = bot.findBlock({ matching: [id], maxDistance: 20 })
+      if (block && isValidVec(block.position)) {
+        nearbyBlocks.push({
+          type: typeName,
+          dist: Math.floor(block.position.distanceTo(pos)),
+        })
+      }
     }
+    nearbyBlocks.sort((a, b) => a.dist - b.dist)
   }
-  nearbyBlocks.sort((a, b) => a.dist - b.dist)
 
-  // REAL visible entities — only from bot.entities
-  const entities = Object.values(bot.entities)
-    .filter(e => e !== bot.entity && e.name && e.position.distanceTo(pos) < 20)
-    .sort((a, b) => a.position.distanceTo(pos) - b.position.distanceTo(pos))
-    .slice(0, 5)
-    .map(e => ({ name: e.name, dist: Math.floor(e.position.distanceTo(pos)) }))
+  const allEntities = bot.entities ? Object.values(bot.entities) : []
+
+  // REAL visible entities — only from bot.entities (include player usernames)
+  const entities = pos
+    ? allEntities
+        .filter(e => e !== bot.entity && (e.name || e.username) && isValidVec(e.position) && e.position.distanceTo(pos) < 20)
+        .sort((a, b) => a.position.distanceTo(pos) - b.position.distanceTo(pos))
+        .slice(0, 8)
+        .map(e => ({
+          name: e.type === 'player' && e.username ? `player:${e.username}` : e.name,
+          dist: Math.floor(e.position.distanceTo(pos)),
+        }))
+    : []
 
   // REAL hostile mobs — confirmed from bot.entities
-  const hostileMobs = Object.values(bot.entities)
-    .filter(e => e.name && HOSTILE_MOB_NAMES.has(e.name) && e.position.distanceTo(pos) < 20)
-    .sort((a, b) => a.position.distanceTo(pos) - b.position.distanceTo(pos))
-    .slice(0, 3)
-    .map(e => ({ name: e.name, dist: Math.floor(e.position.distanceTo(pos)) }))
+  const hostileMobs = pos
+    ? allEntities
+        .filter(e => e !== bot.entity && e.name && HOSTILE_MOB_NAMES.has(e.name) && isValidVec(e.position) && e.position.distanceTo(pos) < 20)
+        .sort((a, b) => a.position.distanceTo(pos) - b.position.distanceTo(pos))
+        .slice(0, 5)
+        .map(e => ({ name: e.name, dist: Math.floor(e.position.distanceTo(pos)) }))
+    : []
 
   // REAL dropped items on ground — item entities from server
-  const droppedItems = Object.values(bot.entities)
-    .filter(e => e.type === 'object' && e.objectType === 'Item' && e.position.distanceTo(pos) < 20)
+  const droppedItems = pos
+    ? allEntities.filter(e =>
+        (e.name === 'item' || (e.type === 'object' && e.objectType === 'Item')) &&
+        isValidVec(e.position) &&
+        e.position.distanceTo(pos) < 20
+      )
+    : []
   const droppedCount = droppedItems.length
 
   // Environmental perception — scan on demand; null if unavailable or errors
@@ -59,34 +92,51 @@ function buildGroundedState(bot, state, memory, anger = new Map(), perception = 
   if (perception) {
     try {
       envScan = perception.scan()
-    } catch (err) {
-      // Gracefully degrade if perception scan fails
+    } catch {
       envScan = null
     }
   }
 
+  const hp = typeof bot.health === 'number' && Number.isFinite(bot.health) ? bot.health : null
+  const food = typeof bot.food === 'number' && Number.isFinite(bot.food) ? bot.food : null
+  const busy = Boolean(runtime.taskBusy ?? state.taskBusy)
+  const currentTask = runtime.currentTask ?? state.currentTask ?? null
+  const followTarget = state.followTarget || null
+
   return {
     self: {
-      hp:     bot.health,                // real Minecraft HP  (0–20)
-      food:   bot.food,                  // real Minecraft food (0–20)
-      energy: Math.floor(state.energy),  // hp mapped to 0-100 for engine compatibility
-      hunger: Math.floor(state.hunger),  // food mapped to 0-100 for engine compatibility
+      hp,
+      food,
+      energy: Math.floor(state.energy ?? (hp != null ? (hp / 20) * 100 : 0)),
+      hunger: Math.floor(state.hunger ?? (food != null ? (food / 20) * 100 : 0)),
       goal: state.goal,
-      pos: { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) },
+      busy,
+      currentTask,
+      followTarget,
+      posValid,
+      pos: pos ? { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) } : null,
     },
-    gameMode:   bot.game?.gameMode ?? 'survival',
-    inventory,          // from bot.inventory.items()   — real
-    nearbyBlocks,       // from bot.findBlock()          — real
-    entities,           // from bot.entities             — real
-    hostileMobs,        // filtered to known hostile names — real
-    droppedCount,       // item entities on ground count  — real
-    anger: Array.from(anger.entries()).map(([name, rec]) => ({ name, level: rec.level })),
-    knownLocations: memory.locations.slice(-5).map(l => ({ name: l.name, pos: l.pos })),
-    environment: envScan,          // real-time spatial perception (null if unavailable)
+    busy,
+    currentTask,
+    followTarget,
+    gameMode: bot.game?.gameMode ?? 'survival',
+    inventory,
+    nearbyBlocks,
+    entities,
+    hostileMobs,
+    droppedCount,
+    anger: Array.from(anger.entries()).map(([name, rec]) => ({
+      name,
+      level: Number((rec.level ?? 0).toFixed(1)),
+      count: rec.count || 0,
+      reason: rec.reason || '',
+    })),
+    knownLocations: (memory?.locations || []).slice(-5).map(l => ({ name: l.name, pos: l.pos })),
+    environment: envScan,
   }
 }
 
-// One-line text summary for autonomous narration
+// One-line text summary (for logging/diagnostics)
 function chatSummary(gs) {
   const parts = []
   if (gs.nearbyBlocks.length) {

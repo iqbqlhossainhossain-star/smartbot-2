@@ -1,4 +1,4 @@
-// Load .env from project root before anything else (Featherless API key, model)
+// Load .env from project root before anything else (LLM URLs/models/keys)
 require('./env').loadEnv()
 
 const fs   = require('fs')
@@ -9,8 +9,8 @@ const { pathfinder, Movements, goals } = require('mineflayer-pathfinder')
 const { plugin: pvp } = require('mineflayer-pvp')
 
 const { loadMemory, rememberLocation, rememberEvent, rememberKnowledge, recallLocation } = require('./memory')
-const { buildGroundedState, chatSummary, HOSTILE_MOB_NAMES } = require('./state')
-const { classifyIntent, evaluateSurvival, validateLLMOutput, safeDefault, selectAutonomousGoal, detectInsult } = require('./engine')
+const { buildGroundedState, HOSTILE_MOB_NAMES } = require('./state')
+const { validateLLMOutput } = require('./engine')
 const { queryLLM, checkOllama, getModelName } = require('./llm')
 const log = require('./logger')
 const { safeDig, safeCraft, safeEquip, safeConsume, safePlaceBlock, safeAttack } = require('./safeMineflayer')
@@ -29,21 +29,23 @@ const createPositionGuard            = require('./positionGuard')
 // ── Configuration via env ─────────────────────────────────────────────────────
 const BOT_NAME    = process.env.BOT_NAME    || 'goodkid'
 const SERVER_HOST = process.env.SERVER_HOST || 'thevoid.joinmc.world'
-const SERVER_PORT = 26242
+const SERVER_PORT = parseInt(process.env.SERVER_PORT || '26242', 10)
 const MC_VERSION  = process.env.MC_VERSION  || '1.20.1'
+const MC_AUTH     = process.env.MC_AUTH     || 'offline'
 
 const bot = mineflayer.createBot({
   host:     SERVER_HOST,
   port:     SERVER_PORT,
   username: BOT_NAME,
   version:  MC_VERSION,
+  auth:     MC_AUTH,
 })
 
 bot.loadPlugin(pathfinder)
 bot.loadPlugin(pvp)
 
-const liveness  = createEntityLivenessMonitor(bot, log)
-const movement  = createMovementController(bot, goals, makeMovements, log)
+const liveness = createEntityLivenessMonitor(bot, log)
+const movement = createMovementController(bot, goals, makeMovements, log)
 
 // ── Internal State ─────────────────────────────────────────────────────────────
 const state = {
@@ -51,15 +53,14 @@ const state = {
   hunger: 100,
   goal: 'idle',
   idleTicks: 0,
-  followTarget: null,    // username being followed (specific, not "nearest")
+  followTarget: null,          // username being followed (specific, not "nearest")
   lastActivityAt: Date.now(),  // for global activity watchdog
 }
 
-const memory   = loadMemory()
-const anger    = new Map()  // username → { level, count, lastAt }
-let llmEnabled    = false
-let llmBusy       = false
-let taskBusy      = false
+const memory = loadMemory()
+const anger  = new Map()  // factual relation/hit history: username → { level, count, lastAt, reason }
+let taskBusy = false
+let currentPlayerAttackTarget = null
 
 // ─────────────────────────────────────────────────────────────────────────────
 // TASK OWNERSHIP — token-discipline lifecycle
@@ -116,12 +117,14 @@ async function awaitValidPosition(timeoutMs = 2000) {
   throw new Error(`bot position invalid for ${timeoutMs}ms (post-teleport / pre-spawn race)`)
 }
 
-// ── Utility: rate-limited chat queue ──────────────────────────────────────────
+// ── Utility: rate-limited chat queue (used ONLY for LLM replies) ─────────────
 const chatQueue = []
 let   chatBusy  = false
 
 function safeChat(msg) {
-  const str = String(msg).slice(0, 200)
+  if (typeof msg !== 'string') return
+  const str = msg.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 100)
+  if (!str) return
   if (chatQueue.length >= 5) {
     console.log(`[${BOT_NAME}] [chat-dropped] ${str}`)
     return
@@ -139,10 +142,104 @@ function pumpChat() {
   setTimeout(() => { chatBusy = false; pumpChat() }, 1500)  // 1 msg per 1.5s
 }
 
+// ── Serialized LLM Queue (withLLMLock) ────────────────────────────────────────
+const LLM_PRIORITY = Object.freeze({
+  BACKGROUND: 0,
+  URGENT:     1,
+  DAMAGE:     2,
+  CHAT:       2,
+})
+const MAX_LLM_QUEUE       = 6
+const LLM_LOCK_TIMEOUT_MS = 45_000
+
+const llmQueue = []
+let llmRunning = false
+
+function withLLMLock(fn, { priority = LLM_PRIORITY.BACKGROUND, situation = 'unknown', dedupeKey = null } = {}) {
+  return new Promise((resolve, reject) => {
+    // Deduplicate pending background/world jobs with the same key so they never pile up
+    if (dedupeKey) {
+      const existingIdx = llmQueue.findIndex(j => j.dedupeKey === dedupeKey)
+      if (existingIdx !== -1) {
+        const prev = llmQueue.splice(existingIdx, 1)[0]
+        prev.resolve(null)
+      }
+    }
+
+    if (llmQueue.length >= MAX_LLM_QUEUE) {
+      // Find lowest-priority queued item (from tail) to evict if incoming matters more or equal
+      let lowestIdx = -1
+      let lowestPri = Infinity
+      for (let i = llmQueue.length - 1; i >= 0; i--) {
+        if (llmQueue[i].priority < lowestPri) {
+          lowestPri = llmQueue[i].priority
+          lowestIdx = i
+        }
+      }
+      if (lowestIdx === -1 || priority < lowestPri) {
+        log.debug('llm_queue_dropped_incoming', { situation, priority, queueLen: llmQueue.length })
+        resolve(null)
+        return
+      }
+      const dropped = llmQueue.splice(lowestIdx, 1)[0]
+      log.debug('llm_queue_evicted', { dropped: dropped.situation, for: situation })
+      dropped.resolve(null)
+    }
+
+    const job = { fn, priority, situation, dedupeKey, resolve, reject }
+    // Insert sorted by descending priority, preserving FIFO within the same priority
+    let insertIdx = llmQueue.length
+    for (let i = 0; i < llmQueue.length; i++) {
+      if (llmQueue[i].priority < priority) {
+        insertIdx = i
+        break
+      }
+    }
+    llmQueue.splice(insertIdx, 0, job)
+    pumpLLMQueue()
+  })
+}
+
+async function pumpLLMQueue() {
+  if (llmRunning || llmQueue.length === 0) return
+  llmRunning = true
+  const job = llmQueue.shift()
+  let timeoutTimer = null
+
+  try {
+    const result = await Promise.race([
+      Promise.resolve().then(job.fn),
+      new Promise((_, reject) => {
+        timeoutTimer = setTimeout(
+          () => reject(new Error(`LLM lock timeout after ${LLM_LOCK_TIMEOUT_MS}ms (${job.situation})`)),
+          LLM_LOCK_TIMEOUT_MS
+        )
+      }),
+    ])
+    job.resolve(result)
+  } catch (err) {
+    job.reject(err)
+  } finally {
+    if (timeoutTimer) clearTimeout(timeoutTimer)
+    llmRunning = false
+    if (llmQueue.length > 0) setImmediate(pumpLLMQueue)
+  }
+}
+
+function getCurrentGroundedState() {
+  return buildGroundedState(bot, state, memory, anger, envPerception, {
+    taskBusy,
+    currentTask: currentTaskContext?.goalName || null,
+  })
+}
+
 // ── Boot ───────────────────────────────────────────────────────────────────────
 bot.once('spawn', async () => {
   log.info('spawned', {
-    pos: { x: Math.floor(bot.entity.position.x), y: Math.floor(bot.entity.position.y), z: Math.floor(bot.entity.position.z) },
+    host: SERVER_HOST,
+    port: SERVER_PORT,
+    version: MC_VERSION,
+    pos: safeFloor(bot.entity?.position),
     ...(RECOVERY_CHAIN_ID && { chainId: RECOVERY_CHAIN_ID }),
   })
   if (RECOVERY_CHAIN_ID) {
@@ -165,23 +262,21 @@ bot.once('spawn', async () => {
   locomotionRecovery = createLocomotionRecovery(bot, log)
 
   damagePipeline = createDamagePipeline({
-    bot, log, state, liveness,
+    bot, log, liveness,
     getEnvPerception: () => envPerception,
     getLastEnvScan:   () => lastEnvScan,
-    isTaskBusy:       () => taskBusy,
-    replaceTask,
-    safeChat, safeFloor, isValidVec,
-    getPlayer,
-    bumpAnger, ANGER_HIT, ANGER_ATTACK_LEVEL,
+    safeFloor, isValidVec,
     HAZARD_BLOCKS, HOSTILE_MOB_NAMES, BOT_NAME,
-    tasks,
+    onDamageIncident: handleDamageIncident,
   })
 
-  llmEnabled = await checkOllama()
-  log.info('llm_check', { model: getModelName(), connected: llmEnabled })
+  const llmHealthy = await checkOllama()
+  log.info('llm_check', { model: getModelName(), connected: llmHealthy })
+  console.log(`[${BOT_NAME}] LLM startup check: ${llmHealthy ? 'ok' : 'unreachable (will still retry on demand)'} (${getModelName()})`)
 
-  safeChat(llmEnabled ? `${BOT_NAME} online (${getModelName()}).` : 'LLM offline — using fallback commands.')
-  rememberLocation(memory, 'spawn', bot.entity.position)
+  if (isValidVec(bot.entity?.position)) {
+    rememberLocation(memory, 'spawn', bot.entity.position)
+  }
   rememberEvent(memory, 'spawned', { model: getModelName() })
 
   startStateLoop()
@@ -216,13 +311,13 @@ bot.once('spawn', async () => {
 })
 
 // ── Reconciliation Watchdog ──────────────────────────────────────────────────
-let recoveryAttempts    = 0
-let recoveryEngine      = null
-let envPerception       = null
-let locomotionRecovery  = null
-let damagePipeline      = null
+let recoveryAttempts   = 0
+let recoveryEngine     = null
+let envPerception      = null
+let locomotionRecovery = null
+let damagePipeline     = null
 
-let lastEnvScan         = null
+let lastEnvScan = null
 const PERCEPTION_INTERVAL_MS = 3000
 
 function startReconciliationWatchdog() {
@@ -273,7 +368,7 @@ function classifyFreeze(s) {
   return 'unknown'
 }
 
-let lastFreezeSnapshotAt    = 0
+let lastFreezeSnapshotAt = 0
 const FREEZE_SNAPSHOT_INTERVAL_MS = 5000
 
 function buildFreezeSnapshot(reason) {
@@ -319,7 +414,9 @@ function buildFreezeSnapshot(reason) {
     envRisk:          lastEnvScan?.locomotionRisk ?? null,
     envStuckClass:    lastEnvScan?.stuckClass     ?? null,
     envHazards:       lastEnvScan?.hazardSummary  ?? null,
-    envIsEnclosed:    lastEnvScan?.isEnclosed      ?? null,
+    envIsEnclosed:    lastEnvScan?.isEnclosed     ?? null,
+    llmQueueLen:      llmQueue.length,
+    llmRunning,
     cid: ctx?.correlationId || null,
   }
   snapshot.freezeClass = classifyFreeze(snapshot)
@@ -338,7 +435,7 @@ function startFreezeForensics() {
     if ((taskTooOld || posInvalidLong) && (now - lastFreezeSnapshotAt) > FREEZE_SNAPSHOT_INTERVAL_MS) {
       const reason = taskTooOld && posInvalidLong ? 'task_old_and_pos_invalid'
                    : taskTooOld                   ? 'task_old'
-                                                   : 'pos_invalid_long'
+                                                  : 'pos_invalid_long'
       log.warn('freeze_snapshot', buildFreezeSnapshot(reason))
       lastFreezeSnapshotAt = now
     }
@@ -352,54 +449,35 @@ const HAZARD_BLOCKS = new Set([
   'campfire', 'soul_campfire',
 ])
 
-// ── Anger / Defense System ────────────────────────────────────────────────────
-const ANGER_INSULT       = 1
-const ANGER_HIT          = 2.5
-const ANGER_THRESHOLD    = 3
-const ANGER_ATTACK_LEVEL = 5
-const ANGER_DECAY_PER_S  = 0.5
+// ── Factual Relation / Hit History (passed to LLM, never forces attacks) ─────
+const RELATION_DECAY_PER_S = 0.05
 
-function bumpAnger(username, amount, reason) {
-  const rec = anger.get(username) || { level: 0, count: 0, lastAt: 0 }
-  rec.level   += amount
-  rec.count   += 1
-  rec.lastAt   = Date.now()
-  rec.reason   = reason
+function recordRelationEvent(username, amount, reason) {
+  if (!username) return
+  const rec = anger.get(username) || { level: 0, count: 0, lastAt: 0, reason: '' }
+  rec.level  = Math.min(20, rec.level + amount)
+  rec.count += 1
+  rec.lastAt = Date.now()
+  rec.reason = reason
   anger.set(username, rec)
-  console.log(`[${BOT_NAME}] anger ${username} → ${rec.level.toFixed(1)} (${reason})`)
-  return rec
+  log.info('relation_recorded', { username, level: Number(rec.level.toFixed(1)), count: rec.count, reason })
 }
 
 function startAngerDecay() {
   setInterval(() => {
     for (const [name, rec] of anger.entries()) {
-      rec.level = Math.max(0, rec.level - ANGER_DECAY_PER_S)
+      rec.level = Math.max(0, rec.level - RELATION_DECAY_PER_S)
       if (rec.level <= 0.1) anger.delete(name)
     }
   }, 1000)
 }
 
-function maybeAttackForAnger(username) {
-  const rec = anger.get(username)
-  if (!rec || rec.level < ANGER_ATTACK_LEVEL) return false
-  if (state.energy < 20) return false
-  if (state.goal === 'attacking') return false
-
-  const player = bot.players[username]
-  if (!player?.entity) return false
-
-  // safeChat(`That's it, ${username}. I warned you.`)
-  replaceTask('attacking', () => tasks.taskAttackPlayer(player.entity, username))
-  return true
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
-// DAMAGE PIPELINE & LIFE EVENTS
+// LIFE EVENTS
 // ─────────────────────────────────────────────────────────────────────────────
 
 bot.on('death', () => {
   log.warn('died', { lastGoal: state.goal })
-  // safeChat('I died. Respawning...')
   cancelCurrentTask()
   state.followTarget = null
 })
@@ -407,7 +485,6 @@ bot.on('death', () => {
 bot.on('respawn', () => {
   log.info('respawned', { pos: safeFloor(bot.entity?.position) })
   damagePipeline?.flushDamageState()
-  // safeChat("I'm back. That hurt.")
 })
 
 bot.on('forcedMove', () => {
@@ -425,8 +502,9 @@ bot.on('forcedMove', () => {
 
 function cancelCurrentTask() {
   const oldCtx = currentTaskContext
-  currentTaskToken   = null
-  currentTaskContext = null
+  currentTaskToken          = null
+  currentTaskContext        = null
+  currentPlayerAttackTarget = null
   if (oldCtx?.watchdog) clearTimeout(oldCtx.watchdog)
   if (oldCtx && state.goal === oldCtx.goalName) setGoal('idle', { source: 'cancel_task', token: oldCtx.token })
   movement.forceStop('cancel')
@@ -444,13 +522,10 @@ function interruptFollow() {
   if (!state.followTarget) return
   movement.stop('follow')
   state.followTarget = null
-  setGoal('idle', { source: 'interrupt_follow', reason: 'new_task' })
+  if (state.goal === 'following') {
+    setGoal('idle', { source: 'interrupt_follow', reason: 'new_task' })
+  }
   log.info('follow_interrupted_by_task')
-}
-
-function taskCmd(goalName, fn, opts) {
-  interruptFollow()
-  return runTask(goalName, fn, opts)
 }
 
 const taskFailureCounts = new Map()
@@ -469,23 +544,22 @@ function runTask(goalName, fn, { silent = false } = {}) {
     correlationId: ++correlationCounter,
   }
 
-  taskBusy           = true
+  taskBusy             = true
   setGoal(goalName, { source: 'task_start', token: myToken })
-  state.idleTicks    = 0
+  state.idleTicks      = 0
   state.lastActivityAt = Date.now()
-  currentTaskToken   = myToken
-  currentTaskContext = myCtx
+  currentTaskToken     = myToken
+  currentTaskContext   = myCtx
 
   log.info('task_start', { goal: goalName, silent, cid: myCtx.correlationId })
 
   myCtx.watchdog = setTimeout(() => {
     if (!isOwner(myToken)) return
     log.warn('task_watchdog_kill', { goal: goalName, durationMs: Date.now() - myCtx.startedAt, cid: myCtx.correlationId })
-    // if (!silent) safeChat('Timed out. Resetting.')
     recoveryEngine.report('TASK_HUNG', { source: 'watchdog', goalName, cid: myCtx.correlationId })
   }, 90000)
 
-  fn().then(() => {
+  Promise.resolve().then(fn).then(() => {
     if (!isOwner(myToken)) {
       log.debug('task_complete_stale', { goal: goalName })
       return
@@ -499,7 +573,6 @@ function runTask(goalName, fn, { silent = false } = {}) {
       return
     }
     log.error('task_error', { goal: goalName, message: err.message, durationMs: Date.now() - myCtx.startedAt, cid: myCtx.correlationId })
-    // if (!silent) safeChat(`Error in ${goalName}: ${err.message.slice(0, 80)}`)
 
     movement.forceStop('task_error')
     try { bot.pvp.stop() } catch {}
@@ -523,10 +596,11 @@ function runTask(goalName, fn, { silent = false } = {}) {
       return
     }
     if (myCtx.watchdog) { clearTimeout(myCtx.watchdog); myCtx.watchdog = null }
-    currentTaskToken     = null
-    currentTaskContext   = null
-    taskBusy             = false
-    state.lastActivityAt = Date.now()
+    currentTaskToken          = null
+    currentTaskContext        = null
+    currentPlayerAttackTarget = null
+    taskBusy                  = false
+    state.lastActivityAt      = Date.now()
     bot.clearControlStates()
     if (state.goal === goalName) setGoal('idle', { source: 'task_complete', token: myToken })
   })
@@ -617,7 +691,6 @@ async function navNear(x, y, z, range = 3, priority = movement.PRIORITY.NORMAL) 
 
 const tasks = createTasks({
   bot, log, state, memory, movement, liveness,
-  safeChat,
   safeDig, safeCraft, safeEquip, safeConsume, safePlaceBlock, safeAttack,
   navNear, awaitValidPosition,
   isValidVec, isFiniteNum, safeFloor, safeNormalize2D,
@@ -629,37 +702,45 @@ const tasks = createTasks({
   getLocomotionRecovery: () => locomotionRecovery,
 })
 
-// ── Autonomous Idle Behavior ───────────────────────────────────────────────────
+// ── Cooldowns for Unprompted LLM Situation Routing ───────────────────────────
+const IDLE_THRESHOLD                = 18
+const AUTONOMOUS_LLM_COOLDOWN_MS    = 25_000
+const THREAT_LLM_COOLDOWN_MS        = 10_000
+const LOW_HUNGER_LLM_COOLDOWN_MS    = 30_000
+const NO_FOOD_LLM_COOLDOWN_MS       = 60_000
+const LOW_HEALTH_LLM_COOLDOWN_MS    = 15_000
+const SILENT_DAMAGE_LLM_COOLDOWN_MS = 10_000
 
-const IDLE_THRESHOLD = 18
+let lastAutonomousAskAt   = 0
+let lastThreatAskAt       = 0
+let lastLowHungerAskAt    = 0
+let lastLowHealthAskAt    = 0
+let lastSilentDamageAskAt = 0
 
 function tryAutonomous() {
-  if (taskBusy || state.goal !== 'idle' || state.energy < 35) return
+  if (taskBusy || state.goal !== 'idle') return
 
   state.idleTicks++
   if (state.idleTicks < IDLE_THRESHOLD) return
+  const now = Date.now()
+  if (now - lastAutonomousAskAt < AUTONOMOUS_LLM_COOLDOWN_MS) return
+
   state.idleTicks = 0
+  lastAutonomousAskAt = now
 
-  const myY = bot.entity?.position?.y
-  if (myY != null && !isNaN(myY) && myY < 55) {
-    log.info('autonomous_escape', { y: Math.floor(myY) })
-    runTask('escaping', tasks.taskEscape)
-    return
-  }
+  const pos = safeFloor(bot.entity?.position)
+  const msg = pos
+    ? `You have been idle at (${pos.x}, ${pos.y}, ${pos.z}). Decide what you want to do next based on your state.`
+    : 'You have been idle. Decide what you want to do next based on your state.'
 
-  const gs     = buildGroundedState(bot, state, memory, anger, envPerception)
-  const choice = selectAutonomousGoal(gs)
-
-  if (choice) {
-    log.debug('autonomous_choice', { action: choice.action, target: choice.target })
-    // if (Math.random() < 0.25) safeChat(choice.say)
-    if      (choice.action === 'explore')       runTask('exploring',  tasks.taskExplore,     { silent: true })
-    else if (choice.action === 'gather_wood')   runTask('gathering',  tasks.taskGatherWood,  { silent: true })
-    else if (choice.action === 'craft_planks')  runTask('crafting',   tasks.taskCraftPlanks, { silent: true })
-    else if (choice.action === 'craft')         runTask('crafting',   () => tasks.taskCraftItem(choice.target || 'crafting_table'), { silent: true })
-    else if (choice.action === 'attack_mobs')   runTask('attacking',  tasks.taskAttackMobs)
-    else if (choice.action === 'collect_items') runTask('collecting', tasks.taskCollectNearby, { silent: true })
-  }
+  requestLLMDecision({
+    situation: 'autonomous_idle',
+    message: msg,
+    allowChat: false,
+    priority: LLM_PRIORITY.BACKGROUND,
+    dedupeKey: 'autonomous_idle',
+    shouldRun: () => !taskBusy && state.goal === 'idle',
+  }).catch(err => log.error('autonomous_llm_error', { message: err.message }))
 }
 
 // ── Health Beacon (10s) ───────────────────────────────────────────────────────
@@ -685,6 +766,8 @@ function startHealthBeacon() {
       envRisk:      lastEnvScan?.locomotionRisk ?? null,
       envStuck:     lastEnvScan?.stuckClass     ?? null,
       envHazards:   lastEnvScan?.hazardSummary  ?? null,
+      llmQueueLen:  llmQueue.length,
+      llmRunning,
       cid:  ctx?.correlationId || null,
     })
   }, 10_000)
@@ -707,6 +790,7 @@ function startPerceptionLoop() {
 
     if (!lastEnvScan.valid) return
 
+    // Safety reflex for literal lava contact (kills faster than an LLM round-trip)
     if (lastEnvScan.feetBlock === 'lava' || lastEnvScan.headBlock === 'lava') {
       const now = Date.now()
       if (!taskBusy && now - lastLavaEscapeAt > LAVA_ESCAPE_COOLDOWN_MS) {
@@ -744,21 +828,34 @@ function startActivityWatchdog() {
   }, ACTIVITY_CHECK_INTERVAL_MS)
 }
 
-// ── Threat Reaction Loop ──────────────────────────────────────────────────────
+// ── Threat Detection Loop (routed to LLM) ────────────────────────────────────
 
 function startThreatLoop() {
   setInterval(() => {
-    if (taskBusy || state.energy < 25) return
-    if (!['idle','exploring'].includes(state.goal)) return
+    if (taskBusy || !['idle', 'exploring'].includes(state.goal)) return
+    if (!bot.entity || !isValidVec(bot.entity.position)) return
+
+    const now = Date.now()
+    if (now - lastThreatAskAt < THREAT_LLM_COOLDOWN_MS) return
 
     const mob = bot.nearestEntity(e =>
       e.name && HOSTILE_MOB_NAMES.has(e.name) &&
+      isValidVec(e.position) &&
       e.position.distanceTo(bot.entity.position) < 10
     )
-    if (mob) {
-      // safeChat(`${mob.name} is close. Engaging.`)
-      runTask('attacking', () => tasks.taskAttackMobs())
-    }
+    if (!mob) return
+
+    lastThreatAskAt = now
+    const dist = Math.round(mob.position.distanceTo(bot.entity.position))
+    requestLLMDecision({
+      situation: 'threat_detected',
+      message: `Hostile mob detected: ${mob.name} at ${dist}m. HP ${bot.health}/20, food ${bot.food}/20. Decide how to respond.`,
+      allowChat: false,
+      priority: LLM_PRIORITY.URGENT,
+      dedupeKey: 'threat_detected',
+      allowPreempt: true,
+      shouldRun: () => !taskBusy && ['idle', 'exploring'].includes(state.goal),
+    }).catch(err => log.error('threat_llm_error', { message: err.message }))
   }, 2500)
 }
 
@@ -770,8 +867,20 @@ function startStateLoop() {
     () => {
       if (!isValidVec(bot.entity?.position)) {
         recoveryEngine.report('DESYNC', { source: 'silent_damage', hp: bot.health })
-      } else {
-        recoveryEngine.report('CRITICAL_HP', { source: 'silent_damage', hp: bot.health })
+        return
+      }
+      recoveryEngine.report('CRITICAL_HP', { source: 'silent_damage', hp: bot.health })
+      const now = Date.now()
+      if (now - lastSilentDamageAskAt >= SILENT_DAMAGE_LLM_COOLDOWN_MS) {
+        lastSilentDamageAskAt = now
+        requestLLMDecision({
+          situation: 'silent_damage',
+          message: `HP dropped unexpectedly without a matched damage event (now ${bot.health}/20). Decide how to respond.`,
+          allowChat: false,
+          priority: LLM_PRIORITY.URGENT,
+          dedupeKey: 'silent_damage',
+          allowPreempt: true,
+        }).catch(err => log.error('silent_damage_llm_error', { message: err.message }))
       }
     },
     () => damagePipeline?.getLastReactionAt() ?? 0
@@ -780,26 +889,46 @@ function startStateLoop() {
   setInterval(() => {
     hpWatchdog.tick()
 
-    state.energy = Math.round((bot.health / 20) * 100)
-    state.hunger = Math.round((bot.food   / 20) * 100)
-
-    const active = ['following','exploring','gathering','going_to','attacking','collecting','crafting','building'].includes(state.goal)
-
-    if (state.energy <= 15 && active) {
-      cancelCurrentTask()
-      setGoal('resting', { source: 'state_loop', reason: 'low_hp' })
-      // safeChat('Low health. Pulling back.')
-      rememberEvent(memory, 'low_health', { hp: bot.health })
+    if (typeof bot.health === 'number' && Number.isFinite(bot.health)) {
+      state.energy = Math.round((bot.health / 20) * 100)
+    }
+    if (typeof bot.food === 'number' && Number.isFinite(bot.food)) {
+      state.hunger = Math.round((bot.food / 20) * 100)
     }
 
-    if (state.goal === 'resting' && state.energy >= 80) {
-      setGoal(state.followTarget ? 'following' : 'idle', { source: 'state_loop', reason: 'rest_recovery' })
-      // safeChat('Health up. Ready.')
-      log.info('rest_recovery', { resumedGoal: state.goal, followTarget: state.followTarget })
+    const now = Date.now()
+
+    // Route low health to LLM instead of hardcoding resting/cancelling
+    if (typeof bot.health === 'number' && bot.health <= 8 && bot.health > 0) {
+      if (now - lastLowHealthAskAt >= LOW_HEALTH_LLM_COOLDOWN_MS) {
+        lastLowHealthAskAt = now
+        requestLLMDecision({
+          situation: 'low_health',
+          message: `Health is low (${bot.health.toFixed(1)}/20, food ${bot.food}/20). Decide whether to flee, eat, escape, stop, or keep going.`,
+          allowChat: false,
+          priority: LLM_PRIORITY.URGENT,
+          dedupeKey: 'low_health',
+          allowPreempt: true,
+          shouldRun: () => typeof bot.health === 'number' && bot.health <= 8 && bot.health > 0,
+        }).catch(err => log.error('low_health_llm_error', { message: err.message }))
+      }
     }
 
-    if (bot.food <= 14 && !taskBusy && tasks.FOOD_PRIORITY.some(f => bot.inventory.items().some(i => i.name === f))) {
-      runTask('eating', tasks.taskEatFood, { silent: true })
+    // Route low hunger to LLM instead of hardcoding eat_food
+    if (typeof bot.food === 'number' && bot.food <= 14 && !taskBusy) {
+      const hasFood = tasks.FOOD_PRIORITY.some(f => bot.inventory.items().some(i => i.name === f))
+      const cooldown = hasFood ? LOW_HUNGER_LLM_COOLDOWN_MS : NO_FOOD_LLM_COOLDOWN_MS
+      if (now - lastLowHungerAskAt >= cooldown) {
+        lastLowHungerAskAt = now
+        requestLLMDecision({
+          situation: 'low_hunger',
+          message: `Hunger is low (${bot.food}/20). Food in inventory: ${hasFood ? 'yes' : 'no'}. Decide what to do.`,
+          allowChat: false,
+          priority: LLM_PRIORITY.BACKGROUND,
+          dedupeKey: 'low_hunger',
+          shouldRun: () => !taskBusy && typeof bot.food === 'number' && bot.food <= 14,
+        }).catch(err => log.error('low_hunger_llm_error', { message: err.message }))
+      }
     }
 
     tryAutonomous()
@@ -808,24 +937,18 @@ function startStateLoop() {
     startStateLoop._tickCounter++
     if (startStateLoop._tickCounter % 2 === 0) {
       const pos = bot.entity?.position
-      const posValid = pos && !isNaN(pos.x) && !isNaN(pos.y) && !isNaN(pos.z)
-      if (posValid) {
+      if (isValidVec(pos)) {
         startStateLoop._lastValidPos = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) }
       }
 
       let topAnger = null
-      let totalAnger = 0
       for (const [name, rec] of anger.entries()) {
-        totalAnger += rec.level
         if (!topAnger || rec.level > topAnger.level) topAnger = { name, level: rec.level }
       }
-      const emotion = topAnger
-        ? (topAnger.level >= ANGER_ATTACK_LEVEL ? 'hostile' : topAnger.level >= ANGER_THRESHOLD ? 'irritated' : 'wary')
-        : 'calm'
 
       log.trace('state', {
         goal: state.goal,
-        hp: Number(bot.health.toFixed(1)),
+        hp: typeof bot.health === 'number' ? Number(bot.health.toFixed(1)) : null,
         food: bot.food,
         pos: startStateLoop._lastValidPos || null,
         inventory: bot.inventory.items().slice(0, 16).map(i => `${i.name}x${i.count}`),
@@ -835,7 +958,6 @@ function startStateLoop() {
         anger: anger.size,
         topAngerLevel: topAnger ? Number(topAnger.level.toFixed(1)) : 0,
         topAngerWith: topAnger?.name || null,
-        emotion,
         followTarget: state.followTarget,
         combatMode: state.goal === 'attacking',
         pathActive: !!(bot.pathfinder?.goal),
@@ -845,6 +967,8 @@ function startStateLoop() {
         msSinceLastReaction: damagePipeline ? Date.now() - damagePipeline.getLastReactionAt() : null,
         knownHazardZones:    damagePipeline?.getHazardZonesCount() ?? 0,
         recoveryAttempts,
+        llmQueueLen: llmQueue.length,
+        llmRunning,
         cooldowns: damagePipeline?.getCooldowns() ?? { hitChat: 0, counterPunch: 0, reaction: 0 },
       })
     }
@@ -881,7 +1005,7 @@ function startAgentLoop() {
       } else if (state.goal === 'idle' && lookTick % 20 === 0) {
         lookTarget = getNearestPlayer()
       }
-      if (lookTarget) {
+      if (lookTarget && isValidVec(lookTarget.entity?.position)) {
         try { bot.lookAt(lookTarget.entity.position.offset(0, lookTarget.entity.height, 0)) } catch {}
       }
     }
@@ -899,7 +1023,6 @@ function startAgentLoop() {
           bot.clearControlStates()
           setGoal('idle', { source: 'agent_loop', reason: 'follow_lost' })
           state.followTarget = null
-          // safeChat('Lost you.')
           log.info('follow_lost', { target: prevFollowTarget })
           lostTicks = 0
         }
@@ -921,7 +1044,7 @@ function startAgentLoop() {
         if (stuckCheckTicks >= 4) {
           stuckCheckTicks = 0
           const pos = bot.entity?.position
-          if (pos && lastBotPos && !isNaN(pos.x) && !isNaN(pos.z)) {
+          if (isValidVec(pos) && lastBotPos) {
             const moved = Math.hypot(pos.x - lastBotPos.x, pos.z - lastBotPos.z)
             const targetDist = pos.distanceTo(target.entity.position)
             if (targetDist > 3 && moved < 0.3) {
@@ -937,7 +1060,7 @@ function startAgentLoop() {
               stuckTicks = 0
             }
           }
-          lastBotPos = pos && !isNaN(pos.x) ? { x: pos.x, z: pos.z } : lastBotPos
+          lastBotPos = isValidVec(pos) ? { x: pos.x, z: pos.z } : lastBotPos
         }
       }
     } else {
@@ -958,250 +1081,314 @@ function startAgentLoop() {
 }
 
 function getNearestPlayer() {
+  if (!isValidVec(bot.entity?.position)) return null
   let nearest = null, minDist = Infinity
   for (const name in bot.players) {
     if (name === BOT_NAME) continue
     const p = bot.players[name]
-    if (!p.entity) continue
+    if (!p?.entity || !isValidVec(p.entity.position)) continue
     const d = bot.entity.position.distanceTo(p.entity.position)
     if (d < minDist) { minDist = d; nearest = { name, entity: p.entity, dist: d } }
   }
   return nearest
 }
 
-function getPlayer(username) {
+function findPlayerCaseInsensitive(username) {
   if (!username) return null
-  const p = bot.players[username]
-  if (!p?.entity) return null
-  return { name: username, entity: p.entity, dist: bot.entity.position.distanceTo(p.entity.position) }
+  if (bot.players[username]?.entity) {
+    return { name: username, entity: bot.players[username].entity }
+  }
+  const lower = String(username).trim().toLowerCase()
+  for (const name in bot.players) {
+    if (name.toLowerCase() === lower && bot.players[name]?.entity) {
+      return { name, entity: bot.players[name].entity }
+    }
+  }
+  return null
 }
 
-// ── Decision Pipeline ──────────────────────────────────────────────────────────
+function getPlayer(username) {
+  if (!username || !isValidVec(bot.entity?.position)) return null
+  const found = findPlayerCaseInsensitive(username)
+  if (!found || !isValidVec(found.entity.position)) return null
+  return { name: found.name, entity: found.entity, dist: bot.entity.position.distanceTo(found.entity.position) }
+}
 
-async function handleMessage(username, message) {
-  if (detectInsult(message)) {
-    bumpAnger(username, 1, 'insulted me')
-    const rec = anger.get(username)
-    if (rec.level >= 3) safeChat(`Watch your mouth, ${username}.`)
-    else                safeChat(`Don't talk to me like that.`)
-    if (maybeAttackForAnger(username)) return
+// ── Damage Incident Handler (routed from damagePipeline → LLM) ──────────────
+
+function formatDamageIncident(inc) {
+  const parts = [`Damage incident: type=${inc.type}`, `hits=${inc.hits}`, `hp=${inc.hp ?? 'unknown'}/20`]
+  if (inc.attackerName) parts.push(`player=${inc.attackerName}@${inc.attackerDist ?? '?'}m`)
+  if (inc.mobName) parts.push(`mob=${inc.mobName}@${inc.mobDist ?? '?'}m`)
+  if (inc.hazardName) parts.push(`hazard=${inc.hazardName}`)
+  if (inc.inLava) parts.push('inLava=true')
+  if (inc.inWater) parts.push('inWater=true')
+  if (inc.critical) parts.push('criticalDrop=true')
+  if (inc.pos) parts.push(`pos=(${inc.pos.x},${inc.pos.y},${inc.pos.z})`)
+  parts.push('Decide how to respond.')
+  return parts.join(', ')
+}
+
+function handleDamageIncident(incident) {
+  if (!incident) return
+  if (incident.type === 'player' && incident.attackerName) {
+    // Record factual hit history so the LLM remembers repeated attacks (no forced attack)
+    recordRelationEvent(incident.attackerName, 1, 'hit me')
   }
+  return requestLLMDecision({
+    situation: 'damage_incident',
+    message: formatDamageIncident(incident),
+    sender: incident.attackerName || null,
+    allowChat: false,
+    priority: LLM_PRIORITY.DAMAGE,
+    dedupeKey: 'damage_incident',
+    allowPreempt: true,
+  }).catch(err => log.error('damage_llm_error', { cid: incident.cid, message: err.message }))
+}
 
-  if (llmBusy) { safeChat('Hold on...'); return }
-  llmBusy = true
+// ── Unified LLM Decision Pipeline ─────────────────────────────────────────────
 
-  try {
-    const intent = classifyIntent(message)
-    console.log(`[${BOT_NAME}] intent=${intent} from=${username} msg="${message}"`)
-
-    const survivalBlock = evaluateSurvival(state)
-    if (survivalBlock && ['follow','gather','explore','attack','collect','build','craft'].includes(intent)) {
-      safeChat(survivalBlock.say)
-      return
+async function requestLLMDecision({
+  situation,
+  message,
+  sender = null,
+  allowChat = false,
+  priority = LLM_PRIORITY.BACKGROUND,
+  dedupeKey = null,
+  shouldRun = null,
+  allowPreempt = false,
+}) {
+  return withLLMLock(async () => {
+    if (shouldRun && !shouldRun()) {
+      log.debug('llm_job_skipped_stale', { situation })
+      return null
     }
 
-    const groundedState = buildGroundedState(bot, state, memory, anger, envPerception)
+    const groundedState = getCurrentGroundedState()
+    let result = null
 
-    let result
     try {
-      const raw = await queryLLM(groundedState, intent, message, BOT_NAME)
+      const raw = await queryLLM(groundedState, situation, message, BOT_NAME)
       result = validateLLMOutput(raw)
       if (!result) {
-        console.warn(`[${BOT_NAME}] LLM output invalid:`, JSON.stringify(raw))
-        result = safeDefault(intent)
+        log.warn('llm_output_invalid', { situation, raw })
+        return null
       }
     } catch (err) {
-      console.error(`[${BOT_NAME}] LLM error:`, err.message)
-      safeChat(`LLM error: ${err.message.slice(0, 60)}`)
-      result = safeDefault(intent)
+      log.error('llm_error', { situation, message: err.message })
+      return null
     }
 
-    console.log(`[${BOT_NAME}] decision=${result.decision} action=${result.action} reason="${result.reason}"`)
+    log.info('llm_decision', {
+      situation,
+      sender,
+      decision: result.decision,
+      action: result.action,
+      target: result.target || null,
+      reason: result.reason,
+      hasSay: Boolean(result.say),
+    })
 
-    executeAction(result, username, groundedState)
-    safeChat(result.say)
+    const acted = executeAction(result, sender, groundedState, { allowPreempt })
 
-    if (result.action !== 'none') {
-      rememberEvent(memory, 'acted', { intent, action: result.action, decision: result.decision })
+    // Only emit chat for actual player chat replies; suppress unprompted/autonomous spam
+    if (allowChat && result.say) {
+      safeChat(result.say)
     }
+
+    if (acted && result.action !== 'none') {
+      rememberEvent(memory, 'acted', {
+        situation,
+        action: result.action,
+        decision: result.decision,
+        ...(result.target && { target: result.target }),
+      })
+    }
+
+    return result
+  }, { priority, situation, dedupeKey })
+}
+
+async function handleMessage(username, message) {
+  try {
+    await requestLLMDecision({
+      situation: 'player_chat',
+      message: `${username}: ${message}`,
+      sender: username,
+      allowChat: true,
+      priority: LLM_PRIORITY.CHAT,
+      allowPreempt: false,
+    })
   } catch (err) {
-    console.error(`[${BOT_NAME}] handleMessage fatal:`, err.message)
-    safeChat(`Internal error: ${err.message.slice(0, 80)}`)
-  } finally {
-    llmBusy = false
+    log.error('handle_message_fatal', { username, message: err.message })
   }
 }
 
-// ── Safe Action Map ────────────────────────────────────────────────────────────
+// ── Mechanical Action Executor (no hardcoded dialogue or policy overrides) ───
 
-function executeAction(result, username, groundedState) {
-  if (result.decision !== 'accept') return
+function parseMineTarget(rawTarget) {
+  const cleaned = String(rawTarget || '').trim()
+  if (!cleaned) return null
+  // Supports "iron_ore 5", "iron_ore x5", or "5 iron_ore"
+  let m = cleaned.match(/^(.+?)\s+x?(\d+)$/i)
+  if (m) return { name: m[1].trim().replace(/ /g, '_').toLowerCase(), count: Math.min(Math.max(parseInt(m[2], 10), 1), 16) }
+  m = cleaned.match(/^(\d+)\s+x?(.+)$/i)
+  if (m) return { name: m[2].trim().replace(/ /g, '_').toLowerCase(), count: Math.min(Math.max(parseInt(m[1], 10), 1), 16) }
+  return { name: cleaned.replace(/ /g, '_').toLowerCase(), count: 1 }
+}
 
-  const movementActions = ['follow','explore','gather_wood','craft_planks','attack_mobs','attack_player','collect_items','build_house_smart']
-  if (movementActions.includes(result.action) && state.energy < 25) {
-    result.say = 'Too tired right now.'
-    return
+function executeAction(result, sender, _groundedState, { allowPreempt = false } = {}) {
+  if (!result || result.decision !== 'accept') return false
+
+  function launchTask(goalName, fn, { urgent = false, silent = false } = {}) {
+    if (!taskBusy) {
+      interruptFollow()
+      return runTask(goalName, fn, { silent })
+    }
+    if (allowPreempt || urgent) {
+      interruptFollow()
+      return replaceTask(goalName, fn, { silent })
+    }
+    log.info('action_skipped_busy', { requestedGoal: goalName, currentGoal: state.goal })
+    return false
   }
-
-  const taskActions = ['explore','gather_wood','craft_planks','go_to','attack_mobs','attack_player','collect_items','craft','build_house_smart']
-  if (taskActions.includes(result.action) && taskBusy) {
-    result.say = "Still busy — give me a sec."
-    return
-  }
-  if (taskActions.includes(result.action)) interruptFollow()
 
   switch (result.action) {
-
-    case 'follow':
-      state.followTarget = username
+    case 'follow': {
+      const requested = result.target || sender
+      const targetPlayer = requested ? getPlayer(requested) : null
+      const followName = targetPlayer?.name || (sender ? sender : null)
+      if (!followName) {
+        log.warn('action_follow_no_target', { target: result.target || null, sender })
+        return false
+      }
+      if (taskBusy) cancelCurrentTask()
+      state.followTarget = followName
       setGoal('following', { source: 'llm', reason: 'action=follow' })
       state.idleTicks = 0
-      rememberKnowledge(memory, 'following_player', username)
-      break
+      rememberKnowledge(memory, 'following_player', followName)
+      return true
+    }
 
     case 'stop':
       cancelCurrentTask()
       state.followTarget = null
-      break
+      setGoal('idle', { source: 'llm', reason: 'action=stop' })
+      return true
 
-    case 'explore':       runTask('exploring', tasks.taskExplore); break
-    case 'craft_planks':  runTask('crafting',  tasks.taskCraftPlanks); break
+    case 'explore':
+      return launchTask('exploring', tasks.taskExplore)
 
-    case 'gather_wood': {
-      const hasLogs = groundedState.nearbyBlocks.some(b => b.type.endsWith('_log'))
-      if (!hasLogs) { result.say = 'No trees in range.'; return }
-      runTask('gathering', tasks.taskGatherWood)
-      break
-    }
+    case 'craft_planks':
+      return launchTask('crafting', tasks.taskCraftPlanks)
+
+    case 'gather_wood':
+      return launchTask('gathering', tasks.taskGatherWood)
 
     case 'go_to':
-      if (result.target) runTask('going_to', () => tasks.taskGoTo(result.target))
-      break
+      if (!result.target) {
+        log.warn('action_missing_target', { action: 'go_to' })
+        return false
+      }
+      return launchTask('going_to', () => tasks.taskGoTo(result.target))
 
-    case 'remember_here':
-      rememberLocation(memory, `${username}_mark`, bot.entity.position)
-      break
+    case 'remember_here': {
+      if (!isValidVec(bot.entity?.position)) {
+        log.warn('action_remember_invalid_pos')
+        return false
+      }
+      const label = (result.target || `${sender || 'bot'}_mark`).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40)
+      rememberLocation(memory, label, bot.entity.position)
+      return true
+    }
 
     case 'attack_mobs':
-      if (!groundedState.hostileMobs.length) { result.say = 'No hostile mobs visible.'; return }
-      runTask('attacking', tasks.taskAttackMobs)
-      break
+      if (taskBusy && state.goal === 'attacking' && !currentPlayerAttackTarget) return true
+      return launchTask('attacking', tasks.taskAttackMobs, { urgent: allowPreempt })
 
     case 'attack_player': {
-      const tgt = result.target
-      const player = tgt ? bot.players[tgt] : null
-      if (!player?.entity) { result.say = `Can't see ${tgt || 'them'}.`; return }
-      runTask('attacking', () => tasks.taskAttackPlayer(player.entity, tgt))
-      break
+      const tgt = result.target || sender
+      const player = findPlayerCaseInsensitive(tgt)
+      if (!player?.entity) {
+        log.warn('action_attack_player_missing', { target: tgt || null })
+        return false
+      }
+      if (taskBusy && state.goal === 'attacking' && currentPlayerAttackTarget === player.name) {
+        return true
+      }
+      const ok = launchTask('attacking', () => tasks.taskAttackPlayer(player.entity, player.name), { urgent: allowPreempt })
+      if (ok) currentPlayerAttackTarget = player.name
+      return ok
     }
 
     case 'collect_items':
-      if (groundedState.droppedCount === 0) { result.say = 'No items on the ground.'; return }
-      runTask('collecting', tasks.taskCollectNearby)
-      break
+      return launchTask('collecting', tasks.taskCollectNearby)
 
-    case 'craft': {
-      const itemName = result.target || 'crafting_table'
-      runTask('crafting', () => tasks.taskCraftItem(itemName))
-      break
-    }
+    case 'craft':
+      if (!result.target) {
+        log.warn('action_missing_target', { action: 'craft' })
+        return false
+      }
+      return launchTask('crafting', () => tasks.taskCraftItem(result.target))
 
-    case 'place_block': {
-      const blockName = result.target || 'crafting_table'
-      runTask('placing', () => tasks.taskPlaceBlock(blockName))
-      break
-    }
+    case 'place_block':
+      if (!result.target) {
+        log.warn('action_missing_target', { action: 'place_block' })
+        return false
+      }
+      return launchTask('placing', () => tasks.taskPlaceBlock(result.target))
 
     case 'mine_block': {
-      const blockName = result.target || 'stone'
-      const m = blockName.match(/^(.+?)\s*x?\s*(\d+)$/)
-      const name = m ? m[1] : blockName
-      const count = m ? parseInt(m[2]) : 1
-      runTask('mining', () => tasks.taskMineBlock(name, Math.min(count, 16)))
-      break
+      const parsed = parseMineTarget(result.target)
+      if (!parsed) {
+        log.warn('action_missing_target', { action: 'mine_block' })
+        return false
+      }
+      return launchTask('mining', () => tasks.taskMineBlock(parsed.name, parsed.count))
     }
 
     case 'eat_food':
-      runTask('eating', tasks.taskEatFood)
-      break
+      return launchTask('eating', tasks.taskEatFood, { urgent: allowPreempt })
 
     case 'flee':
-      runTask('fleeing', tasks.taskFlee)
-      break
+      return launchTask('fleeing', tasks.taskFlee, { urgent: true })
 
     case 'escape':
-      runTask('escaping', tasks.taskEscape)
-      break
+      return launchTask('escaping', tasks.taskEscape, { urgent: true })
 
     case 'build_house_smart':
-      runTask('building', tasks.taskBuildHouseSmart)
-      break
+      return launchTask('building', tasks.taskBuildHouseSmart)
 
     case 'none':
-    default: break
+    default:
+      return false
   }
 }
 
-// ── Fallback Commands (LLM offline) ───────────────────────────────────────────
-
-function fallbackCommand(username, message) {
-  const cmd = message.trim().toLowerCase()
-
-  if (cmd === 'follow me')                           { if (state.energy < 25) { safeChat('Too tired.'); return }; state.followTarget = username; setGoal('following', { source: 'fallback_cmd', reason: 'follow_me' }); safeChat('Following.') }
-  else if (cmd === 'stop')                           { cancelCurrentTask(); state.followTarget = null; safeChat('Stopped.') }
-  else if (cmd === 'status')                         { safeChat(`Goal: ${state.goal} | E:${state.energy.toFixed(0)} H:${state.hunger.toFixed(0)} | anger:${anger.size}`) }
-  else if (cmd === 'explore')                        { if (!taskCmd('exploring', tasks.taskExplore)) safeChat("Busy.") }
-  else if (cmd === 'get wood' || cmd === 'chop tree'){ if (!taskCmd('gathering', tasks.taskGatherWood)) safeChat("Busy.") }
-  else if (cmd === 'make planks')                    { if (!taskCmd('crafting', tasks.taskCraftPlanks)) safeChat("Busy.") }
-  else if (cmd === 'attack' || cmd === 'fight')      { if (!taskCmd('attacking', tasks.taskAttackMobs)) safeChat("Busy.") }
-  else if (cmd === 'collect' || cmd === 'pick up')   { if (!taskCmd('collecting', tasks.taskCollectNearby)) safeChat("Busy.") }
-  else if (cmd === 'build house')                    { if (!taskCmd('building', tasks.taskBuildHouseSmart)) safeChat("Busy.") }
-  else if (cmd === 'inventory')                      { const it = bot.inventory.items(); safeChat(it.length ? it.map(i=>`${i.name}x${i.count}`).join(', ') : 'Empty.') }
-  else if (cmd === 'look around')                    { const gs = buildGroundedState(bot, state, memory, anger, envPerception); safeChat(`I see: ${chatSummary(gs) || 'nothing'}`) }
-  else {
-    const m = cmd.match(/^craft (.+)$/);    if (m) { if (!taskCmd('crafting', () => tasks.taskCraftItem(m[1]))) safeChat("Busy."); return }
-    const p = cmd.match(/^place (.+)$/);    if (p) { if (!taskCmd('placing', () => tasks.taskPlaceBlock(p[1].trim()))) safeChat("Busy."); return }
-    const mn = cmd.match(/^mine (.+)$/);    if (mn) {
-      const parts = mn[1].trim().match(/^(.+?)\s+(\d+)$/)
-      const name = parts ? parts[1] : mn[1].trim()
-      const cnt = parts ? Math.min(parseInt(parts[2]), 16) : 1
-      if (!taskCmd('mining', () => tasks.taskMineBlock(name, cnt))) safeChat("Busy."); return
-    }
-    if (cmd === 'eat')                      { if (!taskCmd('eating', tasks.taskEatFood)) safeChat("Busy."); return }
-    if (cmd === 'flee' || cmd === 'run')    { if (!taskCmd('fleeing', tasks.taskFlee)) safeChat("Busy."); return }
-    if (cmd === 'escape' || cmd === 'climb out' || cmd === 'get out') { if (!taskCmd('escaping', tasks.taskEscape)) safeChat("Busy."); return }
-    const w = cmd.match(/^where is (.+)$/); if (w) { const loc = recallLocation(memory, w[1].trim()); safeChat(loc ? `${w[1]}: ${loc.pos.x}, ${loc.pos.y}, ${loc.pos.z}` : `Don't know.`); return }
-    const g = cmd.match(/^go to (.+)$/);    if (g) { if (!taskCmd('going_to', () => tasks.taskGoTo(g[1].trim()))) safeChat("Busy."); else safeChat(`Going to ${g[1]}.`) }
-  }
-}
-
-// ── Chat Entry ─────────────────────────────────────────────────────────────────
+// ── Chat Entry (straight to LLM) ──────────────────────────────────────────────
 
 bot.on('chat', (username, message) => {
   if (username === BOT_NAME) return
-  if (/online \(.+\)\.?$/.test(message)) return
-  if (message === 'Hold on...' || message === 'LLM offline — using fallback commands.') return
+  if (!message || !message.trim()) return
   try {
-    if (llmEnabled) handleMessage(username, message)
-    else            fallbackCommand(username, message)
+    handleMessage(username, message)
   } catch (err) {
-    console.error(`[${BOT_NAME}] chat handler error:`, err)
-    safeChat(`Error: ${err.message.slice(0, 80)}`)
+    log.error('chat_handler_error', { username, message: err.message })
   }
 })
 
 // ── Exit reason persistence ───────────────────────────────────────────────────
 
-const EXIT_REASON_PATH = path.join(__dirname, 'exit_reason.json')
+const EXIT_REASON_PATH  = path.join(__dirname, 'exit_reason.json')
 const RECOVERY_CHAIN_ID = process.env.RECOVERY_CHAIN_ID || null
 
 function writeExitReason(reason) {
   try {
     fs.writeFileSync(EXIT_REASON_PATH, JSON.stringify({
       reason,
-      exitAt:          Date.now(),
-      livenessState:   liveness?.getState() || null,
-      chainId:         RECOVERY_CHAIN_ID,
+      exitAt:        Date.now(),
+      livenessState: liveness?.getState() || null,
+      chainId:       RECOVERY_CHAIN_ID,
     }))
   } catch {}
 }
@@ -1228,9 +1415,8 @@ bot.on('end', reason => {
   setTimeout(() => process.exit(0), 200)
 })
 
-process.on('uncaughtException',  err => {
+process.on('uncaughtException', err => {
   log.fatal('uncaught_exception', { message: err.message, stack: err.stack })
-  safeChat(`Crash: ${err.message.slice(0,80)}`)
   writeExitReason('crash')
   setTimeout(() => process.exit(1), 500)
 })

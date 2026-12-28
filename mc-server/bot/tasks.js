@@ -156,6 +156,18 @@ module.exports = function createTasks(deps) {
     } catch { return null }
   }
 
+  const REPLACEABLE_BLOCKS = new Set([
+    'air', 'cave_air', 'void_air',
+    'short_grass', 'tall_grass', 'fern', 'large_fern',
+    'dead_bush', 'snow', 'vine', 'seagrass', 'tall_seagrass',
+  ])
+
+  function isReplaceableBlock(block) {
+    if (!block) return false
+    if (block.name === 'grass_block' || block.name === 'dirt') return false
+    return REPLACEABLE_BLOCKS.has(block.name) || block.boundingBox === 'empty'
+  }
+
   // Place a block from inventory in front of the bot (or adjacent if blocked).
   // Returns true on success, false if no spot found or no item.
   async function placeFromInventory(blockName) {
@@ -183,7 +195,7 @@ module.exports = function createTasks(deps) {
     for (const [ox, oy, oz] of offsets) {
       const targetPos = here.offset(ox, oy, oz)
       const current = bot.blockAt(targetPos)
-      if (!current || (current.name !== 'air' && current.name !== 'cave_air' && current.name !== 'void_air' && current.name !== 'grass')) continue
+      if (!isReplaceableBlock(current)) continue
 
       // Find a solid reference block adjacent to the target to "click on"
       const adj = [[0,-1,0],[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,1,0]]
@@ -612,10 +624,6 @@ module.exports = function createTasks(deps) {
     safeChat(`Coming for you, ${username}.`)
     await safeAttack(bot, entity, { maxMs: 10_000, label: username })
 
-    // Reduce anger after fighting
-    const rec = anger.get(username)
-    if (rec) rec.level = Math.max(0, rec.level - 3)
-    safeChat('We even now.')
     rememberEvent(memory, 'fought_player', { username })
   }
 
@@ -834,7 +842,6 @@ module.exports = function createTasks(deps) {
     const scan  = getLastEnvScan() || (ep ? ep.scan() : null)
     const stuck = scan?.stuckClass || 'unknown'
     log.warn('blind_survival_start', { livenessState: liveness.getState(), stuckClass: stuck, risk: scan?.locomotionRisk ?? null })
-    safeChat('Taking hits. Moving.')
 
     const lr = getLocomotionRecovery()
     if (lr && scan?.valid !== false) {
@@ -857,6 +864,69 @@ module.exports = function createTasks(deps) {
   }
 
   // ── Tasks: building ──────────────────────────────────────────────────────────
+
+  function clampInt(n, min, max, fallback) {
+    const v = parseInt(n, 10)
+    if (!Number.isFinite(v)) return fallback
+    return Math.min(Math.max(v, min), max)
+  }
+
+  function parseBlueprint(raw) {
+    const defaults = {
+      width: 5,
+      depth: 5,
+      height: 3,
+      wallBlock: null,  // null = auto-pick available planks
+      roofBlock: null,  // null = same as wallBlock
+      doorSide: 'north',
+    }
+    if (!raw || typeof raw !== 'string') return defaults
+    const trimmed = raw.trim()
+    if (!trimmed) return defaults
+
+    const bp = { ...defaults }
+    if (trimmed.startsWith('{')) {
+      try {
+        const obj = JSON.parse(trimmed)
+        if (obj && typeof obj === 'object') {
+          if (obj.width != null)  bp.width  = clampInt(obj.width, 3, 11, defaults.width)
+          if (obj.depth != null)  bp.depth  = clampInt(obj.depth, 3, 11, defaults.depth)
+          if (obj.height != null) bp.height = clampInt(obj.height, 2, 6, defaults.height)
+          if (typeof obj.wall === 'string') bp.wallBlock = obj.wall.replace(/ /g, '_').toLowerCase()
+          if (typeof obj.wallBlock === 'string') bp.wallBlock = obj.wallBlock.replace(/ /g, '_').toLowerCase()
+          if (typeof obj.roof === 'string') bp.roofBlock = obj.roof.replace(/ /g, '_').toLowerCase()
+          if (typeof obj.roofBlock === 'string') bp.roofBlock = obj.roofBlock.replace(/ /g, '_').toLowerCase()
+          if (typeof obj.door === 'string') bp.doorSide = obj.door.toLowerCase()
+          if (typeof obj.doorSide === 'string') bp.doorSide = obj.doorSide.toLowerCase()
+        }
+      } catch {
+        // Fall through to shorthand parsing / defaults
+      }
+    } else {
+      // Shorthand: e.g. "7x5x4 oak_planks cobblestone south"
+      const dimMatch = trimmed.match(/\b(\d+)\s*[xX]\s*(\d+)(?:\s*[xX]\s*(\d+))?\b/)
+      if (dimMatch) {
+        bp.width  = clampInt(dimMatch[1], 3, 11, defaults.width)
+        bp.depth  = clampInt(dimMatch[2], 3, 11, defaults.depth)
+        if (dimMatch[3]) bp.height = clampInt(dimMatch[3], 2, 6, defaults.height)
+      }
+      const tokens = trimmed.toLowerCase().split(/[\s,;]+/).filter(Boolean)
+      const sides = new Set(['north', 'south', 'east', 'west'])
+      const blocks = []
+      for (const t of tokens) {
+        if (/^\d+x\d+(?:x\d+)?$/i.test(t)) continue
+        if (sides.has(t)) { bp.doorSide = t; continue }
+        if (bot.registry?.itemsByName?.[t]) blocks.push(t)
+      }
+      if (blocks[0]) bp.wallBlock = blocks[0]
+      if (blocks[1]) bp.roofBlock = blocks[1]
+    }
+
+    if (bp.wallBlock && !bot.registry?.itemsByName?.[bp.wallBlock]) bp.wallBlock = null
+    if (bp.roofBlock && !bot.registry?.itemsByName?.[bp.roofBlock]) bp.roofBlock = null
+    if (!['north', 'south', 'east', 'west'].includes(bp.doorSide)) bp.doorSide = 'north'
+    return bp
+  }
 
   async function placeBlockAt(targetPos, blockName) {
     const current = bot.blockAt(targetPos)
@@ -882,47 +952,75 @@ module.exports = function createTasks(deps) {
     return false
   }
 
-  async function buildHouseStructure() {
+  async function buildHouseStructure(blueprint = null) {
+    const bp = blueprint || parseBlueprint(null)
     const planks = bot.inventory.items().filter(i => PLANK_NAMES.includes(i.name))
-    if (!planks.length) { safeChat('No planks to build with.'); return }
-    const plankName = planks[0].name
+    const wallName = (bp.wallBlock && countInInv([bp.wallBlock]) > 0)
+      ? bp.wallBlock
+      : planks[0]?.name
+    if (!wallName) { log.warn('build_no_blocks'); return }
+    const roofName = (bp.roofBlock && countInInv([bp.roofBlock]) > 0)
+      ? bp.roofBlock
+      : wallName
 
-    const origin = bot.entity.position.floored().offset(0, 0, -5)
-    console.log(`[${BOT_NAME}] Building house at ${origin}`)
+    const halfW = Math.floor(bp.width / 2)
+    const minX = -halfW
+    const maxX = minX + bp.width - 1
+    const halfD = Math.floor(bp.depth / 2)
+    const minZ = -halfD
+    const maxZ = minZ + bp.depth - 1
+
+    const origin = bot.entity.position.floored().offset(0, 0, -Math.max(4, halfD + 3))
+    log.info('build_house_start', { origin: safeFloor(origin), width: bp.width, depth: bp.depth, height: bp.height, wallName, roofName, doorSide: bp.doorSide })
 
     let outOfBlocks = false
 
-    // Walls: 5x5 perimeter, 3 high, door gap at (0, 1-2, -2)
-    for (let y = 1; y <= 3 && !outOfBlocks; y++) {
-      for (let x = -2; x <= 2 && !outOfBlocks; x++) {
-        for (let z = -2; z <= 2 && !outOfBlocks; z++) {
-          if (Math.abs(x) !== 2 && Math.abs(z) !== 2) continue
-          if (z === -2 && x === 0 && y <= 2) continue  // door
+    const isDoor = (x, y, z) => {
+      if (y > 2) return false
+      if (bp.doorSide === 'north') return z === minZ && x === 0
+      if (bp.doorSide === 'south') return z === maxZ && x === 0
+      if (bp.doorSide === 'west')  return x === minX && z === 0
+      if (bp.doorSide === 'east')  return x === maxX && z === 0
+      return z === minZ && x === 0
+    }
 
-          const ok = await placeBlockAt(origin.offset(x, y, z), plankName)
-          if (!ok && countInInv([plankName]) === 0) { safeChat('Out of planks.'); outOfBlocks = true }
+    // Walls
+    for (let y = 1; y <= bp.height && !outOfBlocks; y++) {
+      for (let x = minX; x <= maxX && !outOfBlocks; x++) {
+        for (let z = minZ; z <= maxZ && !outOfBlocks; z++) {
+          if (x !== minX && x !== maxX && z !== minZ && z !== maxZ) continue
+          if (isDoor(x, y, z)) continue
+
+          const ok = await placeBlockAt(origin.offset(x, y, z), wallName)
+          if (!ok && countInInv([wallName]) === 0) { outOfBlocks = true }
         }
       }
     }
 
     // Roof
-    for (let x = -2; x <= 2 && !outOfBlocks; x++) {
-      for (let z = -2; z <= 2 && !outOfBlocks; z++) {
-        const ok = await placeBlockAt(origin.offset(x, 4, z), plankName)
-        if (!ok && countInInv([plankName]) === 0) { safeChat('Out of planks on roof.'); outOfBlocks = true }
+    const roofY = bp.height + 1
+    for (let x = minX; x <= maxX && !outOfBlocks; x++) {
+      for (let z = minZ; z <= maxZ && !outOfBlocks; z++) {
+        const ok = await placeBlockAt(origin.offset(x, roofY, z), roofName)
+        if (!ok && countInInv([roofName]) === 0) { outOfBlocks = true }
       }
     }
 
     if (!outOfBlocks) {
-      safeChat('House done!')
       rememberLocation(memory, 'house', origin)
-      rememberEvent(memory, 'built_house', {})
+      rememberEvent(memory, 'built_house', { width: bp.width, depth: bp.depth, height: bp.height, wall: wallName, roof: roofName })
     }
   }
 
-  // Smart agentic house building — auto-chains: gather wood → craft planks → place blocks
-  async function taskBuildHouseSmart() {
-    safeChat('Starting house. Will gather and craft if needed.')
+  // Smart agentic house building — accepts optional blueprint via target,
+  // falls back to simple 5x5x3 house, and keeps auto gather wood → craft planks chain.
+  async function taskBuildHouseSmart(rawBlueprint = null) {
+    const bp = parseBlueprint(rawBlueprint)
+    const wallBlocksNeeded = (2 * (bp.width + bp.depth) - 4) * bp.height - 2
+    const roofBlocksNeeded = bp.width * bp.depth
+    const minPlanksNeeded  = (bp.wallBlock || bp.roofBlock)
+      ? 30
+      : Math.max(30, wallBlocksNeeded + roofBlocksNeeded)
 
     let plankCount = countInInv(PLANK_NAMES)
 
@@ -932,20 +1030,20 @@ module.exports = function createTasks(deps) {
       plankCount = countInInv(PLANK_NAMES)
     }
 
-    // Step 2: while not enough, gather more wood and craft
-    let attempts = 0
-    while (plankCount < 30 && attempts < 12) {
-      attempts++
-      const stillNeed = 30 - plankCount
-      const logsNeeded = Math.ceil(stillNeed / 4)
+    const hasCustomWall = bp.wallBlock && countInInv([bp.wallBlock]) >= Math.min(20, wallBlocksNeeded)
 
-      safeChat(`Have ${plankCount} planks, need ${30 - plankCount} more. Gathering wood (try ${attempts}/12).`)
+    // Step 2: if using wood or lacking custom wall blocks, gather more wood and craft
+    let attempts = 0
+    while (!hasCustomWall && plankCount < minPlanksNeeded && attempts < 12) {
+      attempts++
+      const stillNeed = minPlanksNeeded - plankCount
+      const logsNeeded = Math.ceil(stillNeed / 4)
 
       let chopped = 0
       while (chopped < logsNeeded) {
         const ids = logIds()
         const logBlock = bot.findBlock({ matching: ids, maxDistance: 60 })
-        if (!logBlock) { safeChat('No more trees in range. Stopping.'); return }
+        if (!logBlock) { log.warn('build_no_trees_in_range'); return }
         try {
           await navNear(logBlock.position.x, logBlock.position.y, logBlock.position.z, 2)
           const fresh = bot.blockAt(logBlock.position)
@@ -965,13 +1063,12 @@ module.exports = function createTasks(deps) {
       plankCount = countInInv(PLANK_NAMES)
     }
 
-    if (plankCount < 30) {
-      safeChat(`Couldn't gather enough planks (${plankCount}). Aborting.`)
+    if (!hasCustomWall && plankCount < 30) {
+      log.warn('build_insufficient_planks', { plankCount })
       return
     }
 
-    safeChat(`Have ${plankCount} planks. Building now.`)
-    await buildHouseStructure()
+    await buildHouseStructure(bp)
   }
 
   return {

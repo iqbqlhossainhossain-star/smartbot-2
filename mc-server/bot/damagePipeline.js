@@ -20,25 +20,30 @@
 
 'use strict'
 
-const DAMAGE_WINDOW_MS     = 1500   // damage events within this window are one incident
-const REACTION_COOLDOWN_MS = 3000   // never forward more often than this (unless critical bypass)
-const HAZARD_MEMORY_MS     = 60000  // hazard zones remembered for 1 min
+const DAMAGE_WINDOW_MS          = 1500   // damage events within this window are one incident
+const REACTION_COOLDOWN_MS      = 3000   // cooldown for repeated events of the same incident type
+const SUSTAINED_DAMAGE_COOLDOWN = 8000   // allow follow-up LLM request if HP keeps dropping after a defensive action
+const HAZARD_MEMORY_MS          = 60000  // hazard zones remembered for 1 min
+const DEFENSIVE_ACTIONS         = new Set(['flee', 'escape', 'eat_food', 'attack_mobs', 'attack_player'])
 
 module.exports = function createDamagePipeline(deps) {
   const {
     bot, log, liveness,
     getEnvPerception,
     getLastEnvScan,
+    getLastLLMAction,
     safeFloor, isValidVec,
     HAZARD_BLOCKS, HOSTILE_MOB_NAMES, BOT_NAME,
     onDamageIncident,                    // (incidentPayload) => void | Promise<void>
   } = deps
 
   // ── State ────────────────────────────────────────────────────────────────────
-  const damageWindow = []       // recent raw damage event captures
-  const hazardZones  = []       // { x, y, z, type, ts } — places we took env damage
+  const damageWindow        = []         // recent raw damage event captures
+  const hazardZones         = []         // { x, y, z, type, ts } — places we took env damage
+  const lastForwardAtByType = new Map()  // incident.type -> timestamp
   let damageState              = 'safe'  // safe | hurt | reacting
   let lastReactionAt           = 0
+  let lastReactionHp           = null
   let damageCorrelationCounter = 0
   // Single damage-staging flag: 'health' handler sets this instead of reacting directly.
   let criticalHpFlag           = null    // { at: number, hp: number } | null
@@ -165,31 +170,51 @@ module.exports = function createDamagePipeline(deps) {
       damageState = 'hurt'
     }
 
-    // Cooldown prevents spamming the LLM on every tick.
-    // Priority bypass: sharp HP drop or critical HP bypasses cooldown once.
-    let criticalBypass = false
+    const incident = classifyIncident(damageWindow)
+    const currentHp = safeHp()
+    const sinceSameType = now - (lastForwardAtByType.get(incident.type) || 0)
     const sinceReaction = now - lastReactionAt
-    if (sinceReaction < REACTION_COOLDOWN_MS) {
-      if (!criticalHpFlag || criticalHpFlag.at <= lastReactionAt) return
+    const lastAction = typeof getLastLLMAction === 'function' ? getLastLLMAction() : null
+    const hpStillDropping = currentHp != null && lastReactionHp != null && currentHp < lastReactionHp
+    const inDefensiveAction = Boolean(lastAction && DEFENSIVE_ACTIONS.has(lastAction))
+
+    // Cooldown prevents spamming the LLM for repeated events of the same incident type.
+    // Exceptions:
+    //  1. Critical/sharp HP drop bypasses cooldown once.
+    //  2. Sustained damage where HP keeps falling after a defensive LLM action allows a follow-up at 8s.
+    let criticalBypass = false
+    let sustainedFollowUp = false
+    if (criticalHpFlag && criticalHpFlag.at > lastReactionAt) {
       log.warn('critical_hp_bypass', { hp: criticalHpFlag.hp, sinceReaction })
       criticalHpFlag = null
       criticalBypass = true
-    } else if (criticalHpFlag) {
-      criticalBypass = true
-      criticalHpFlag = null
+    } else if (sinceSameType < REACTION_COOLDOWN_MS) {
+      return
+    } else if (hpStillDropping && inDefensiveAction) {
+      if (sinceReaction < SUSTAINED_DAMAGE_COOLDOWN) return
+      sustainedFollowUp = true
+      log.info('sustained_damage_followup', {
+        type: incident.type,
+        hp: currentHp,
+        prevReactionHp: lastReactionHp,
+        lastAction,
+        sinceReaction,
+      })
+    } else if (sinceReaction < REACTION_COOLDOWN_MS) {
+      // Different incident type: allow through immediately.
     }
 
-    const incident = classifyIncident(damageWindow)
     const incidentCid = ++damageCorrelationCounter
     const lastEvt = damageWindow[damageWindow.length - 1]
 
     log.info('damage_incident', {
       type: incident.type,
       hits: damageWindow.length,
-      hp: safeHp(),
+      hp: currentHp,
       detail: incident.summary,
       cid: incidentCid,
       critical: criticalBypass,
+      sustained: sustainedFollowUp,
     })
 
     // Record environmental hazard position as factual spatial memory
@@ -208,15 +233,19 @@ module.exports = function createDamagePipeline(deps) {
     }
 
     lastReactionAt = now
+    lastReactionHp = currentHp
+    lastForwardAtByType.set(incident.type, now)
     damageState = 'reacting'
 
     const payload = {
       cid: incidentCid,
       type: incident.type,
       hits: damageWindow.length,
-      hp: safeHp(),
+      hp: currentHp,
       food: typeof bot.food === 'number' ? bot.food : null,
       critical: criticalBypass,
+      sustained: sustainedFollowUp,
+      lastAction: lastAction || null,
       pos: lastEvt.pos,
       posSource: lastEvt.posSource,
       inWater: lastEvt.inWater,
@@ -325,6 +354,8 @@ module.exports = function createDamagePipeline(deps) {
     damageState = 'safe'
     criticalHpFlag = null
     prevHp = null
+    lastReactionHp = null
+    lastForwardAtByType.clear()
   }
 
   // ── Wire up ──────────────────────────────────────────────────────────────────

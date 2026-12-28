@@ -26,29 +26,57 @@ function buildGroundedState(bot, state, memory, anger = new Map(), perception = 
   const posValid = isValidVec(rawPos)
   const pos = posValid ? rawPos : null
 
-  // REAL inventory — aggregated by item name so counts are exact and nothing important is truncated
+  // REAL inventory — aggregated by item name, sorted by count desc, up to 64 unique items
   const itemTotals = new Map()
+  let inventoryTotalItems = 0
   const rawItems = bot.inventory?.items ? bot.inventory.items() : []
   for (const item of rawItems) {
     if (!item?.name || !item.count) continue
     itemTotals.set(item.name, (itemTotals.get(item.name) || 0) + item.count)
+    inventoryTotalItems += item.count
   }
   const inventory = Array.from(itemTotals.entries())
-    .slice(0, 30)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 64)
     .map(([name, count]) => `${name}x${count}`)
 
-  // REAL nearby blocks — only what bot.findBlock() can confirm
+  // REAL nearby blocks — count per type and nearest distance within 20 blocks
   const nearbyBlocks = []
-  if (pos && bot.registry?.blocksByName && typeof bot.findBlock === 'function') {
+  const nearbyBlockCounts = {}
+  if (pos && bot.registry?.blocksByName) {
+    const useFindBlocks = typeof bot.findBlocks === 'function'
+    const useFindBlock  = typeof bot.findBlock === 'function'
     for (const typeName of SCAN_TYPES) {
       const id = bot.registry.blocksByName[typeName]?.id
       if (!id) continue
-      const block = bot.findBlock({ matching: [id], maxDistance: 20 })
-      if (block && isValidVec(block.position)) {
-        nearbyBlocks.push({
-          type: typeName,
-          dist: Math.floor(block.position.distanceTo(pos)),
-        })
+      if (useFindBlocks) {
+        const positions = bot.findBlocks({ matching: [id], maxDistance: 20, count: 64 })
+        if (positions && positions.length > 0) {
+          let minDist = Infinity
+          for (const bp of positions) {
+            if (!isValidVec(bp)) continue
+            const d = bp.distanceTo(pos)
+            if (d < minDist) minDist = d
+          }
+          if (Number.isFinite(minDist)) {
+            nearbyBlockCounts[typeName] = positions.length
+            nearbyBlocks.push({
+              type: typeName,
+              dist: Math.floor(minDist),
+              count: positions.length,
+            })
+          }
+        }
+      } else if (useFindBlock) {
+        const block = bot.findBlock({ matching: [id], maxDistance: 20 })
+        if (block && isValidVec(block.position)) {
+          nearbyBlockCounts[typeName] = 1
+          nearbyBlocks.push({
+            type: typeName,
+            dist: Math.floor(block.position.distanceTo(pos)),
+            count: 1,
+          })
+        }
       }
     }
     nearbyBlocks.sort((a, b) => a.dist - b.dist)
@@ -121,7 +149,9 @@ function buildGroundedState(bot, state, memory, anger = new Map(), perception = 
     followTarget,
     gameMode: bot.game?.gameMode ?? 'survival',
     inventory,
+    inventoryTotalItems,
     nearbyBlocks,
+    nearbyBlockCounts,
     entities,
     hostileMobs,
     droppedCount,

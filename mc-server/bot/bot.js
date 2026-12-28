@@ -11,7 +11,7 @@ const { plugin: pvp } = require('mineflayer-pvp')
 const { loadMemory, rememberLocation, rememberEvent, rememberKnowledge, recallLocation } = require('./memory')
 const { buildGroundedState, HOSTILE_MOB_NAMES } = require('./state')
 const { validateLLMOutput } = require('./engine')
-const { queryLLM, checkOllama, getModelName } = require('./llm')
+const { queryLLM, checkLLM, checkOllama, getModelName } = require('./llm')
 const log = require('./logger')
 const { safeDig, safeCraft, safeEquip, safeConsume, safePlaceBlock, safeAttack } = require('./safeMineflayer')
 const createEntityLivenessMonitor    = require('./entityLiveness')
@@ -144,16 +144,56 @@ function pumpChat() {
 
 // ── Serialized LLM Queue (withLLMLock) ────────────────────────────────────────
 const LLM_PRIORITY = Object.freeze({
-  BACKGROUND: 0,
-  URGENT:     1,
-  DAMAGE:     2,
-  CHAT:       2,
+  BACKGROUND:    0,
+  AUTONOMOUS:    1,
+  LOW_HUNGER:    1,
+  CHAT:          2,
+  DANGER:        3,
+  DAMAGE:        3,
+  THREAT:        3,
+  LOW_HEALTH:    3,
+  SILENT_DAMAGE: 3,
+  URGENT:        3,
 })
 const MAX_LLM_QUEUE       = 6
 const LLM_LOCK_TIMEOUT_MS = 45_000
 
 const llmQueue = []
 let llmRunning = false
+
+// Degraded-mode state (when all LLM providers fail consecutively)
+const LLM_DEGRADED_THRESHOLD   = 3
+const LLM_DEGRADED_LOG_MS      = 60_000
+const LLM_DEGRADED_PROBE_MS    = 60_000
+let llmConsecutiveFailures     = 0
+let llmDegradedMode            = false
+let lastDegradedLogAt          = 0
+let lastLLMAction              = null
+
+function recordLLMSuccess(action) {
+  if (llmDegradedMode) {
+    log.info('llm_degraded_exit', { previousFailures: llmConsecutiveFailures, model: getModelName() })
+    llmDegradedMode = false
+  }
+  llmConsecutiveFailures = 0
+  if (action && action !== 'none') lastLLMAction = action
+}
+
+function recordLLMFailure(situation, message) {
+  llmConsecutiveFailures++
+  const now = Date.now()
+  if (!llmDegradedMode) {
+    log.error('llm_error', { situation, message, consecutiveFailures: llmConsecutiveFailures })
+    if (llmConsecutiveFailures >= LLM_DEGRADED_THRESHOLD) {
+      llmDegradedMode = true
+      lastDegradedLogAt = now
+      log.warn('llm_degraded_enter', { consecutiveFailures: llmConsecutiveFailures, reason: message })
+    }
+  } else if (now - lastDegradedLogAt >= LLM_DEGRADED_LOG_MS) {
+    lastDegradedLogAt = now
+    log.warn('llm_degraded_still_failing', { situation, message, consecutiveFailures: llmConsecutiveFailures })
+  }
+}
 
 function withLLMLock(fn, { priority = LLM_PRIORITY.BACKGROUND, situation = 'unknown', dedupeKey = null } = {}) {
   return new Promise((resolve, reject) => {
@@ -162,7 +202,7 @@ function withLLMLock(fn, { priority = LLM_PRIORITY.BACKGROUND, situation = 'unkn
       const existingIdx = llmQueue.findIndex(j => j.dedupeKey === dedupeKey)
       if (existingIdx !== -1) {
         const prev = llmQueue.splice(existingIdx, 1)[0]
-        prev.resolve(null)
+        prev.resolve({ skipped: 'deduped', situation: prev.situation })
       }
     }
 
@@ -178,12 +218,12 @@ function withLLMLock(fn, { priority = LLM_PRIORITY.BACKGROUND, situation = 'unkn
       }
       if (lowestIdx === -1 || priority < lowestPri) {
         log.debug('llm_queue_dropped_incoming', { situation, priority, queueLen: llmQueue.length })
-        resolve(null)
+        resolve({ skipped: 'queue_full', situation })
         return
       }
       const dropped = llmQueue.splice(lowestIdx, 1)[0]
       log.debug('llm_queue_evicted', { dropped: dropped.situation, for: situation })
-      dropped.resolve(null)
+      dropped.resolve({ skipped: 'evicted', situation: dropped.situation })
     }
 
     const job = { fn, priority, situation, dedupeKey, resolve, reject }
@@ -204,23 +244,31 @@ async function pumpLLMQueue() {
   if (llmRunning || llmQueue.length === 0) return
   llmRunning = true
   const job = llmQueue.shift()
-  let timeoutTimer = null
+  const controller = new AbortController()
+  let timedOut = false
+
+  const timeoutTimer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, LLM_LOCK_TIMEOUT_MS)
 
   try {
-    const result = await Promise.race([
-      Promise.resolve().then(job.fn),
-      new Promise((_, reject) => {
-        timeoutTimer = setTimeout(
-          () => reject(new Error(`LLM lock timeout after ${LLM_LOCK_TIMEOUT_MS}ms (${job.situation})`)),
-          LLM_LOCK_TIMEOUT_MS
-        )
-      }),
-    ])
-    job.resolve(result)
+    // Wait for the aborted job to actually unwind before releasing the lock,
+    // guaranteeing no two LLM jobs are ever in flight simultaneously.
+    const result = await Promise.resolve().then(() => job.fn(controller.signal))
+    if (timedOut) {
+      job.reject(new Error(`LLM lock timeout after ${LLM_LOCK_TIMEOUT_MS}ms (${job.situation})`))
+    } else {
+      job.resolve(result)
+    }
   } catch (err) {
-    job.reject(err)
+    if (timedOut) {
+      job.reject(new Error(`LLM lock timeout after ${LLM_LOCK_TIMEOUT_MS}ms (${job.situation})`))
+    } else {
+      job.reject(err)
+    }
   } finally {
-    if (timeoutTimer) clearTimeout(timeoutTimer)
+    clearTimeout(timeoutTimer)
     llmRunning = false
     if (llmQueue.length > 0) setImmediate(pumpLLMQueue)
   }
@@ -265,12 +313,13 @@ bot.once('spawn', async () => {
     bot, log, liveness,
     getEnvPerception: () => envPerception,
     getLastEnvScan:   () => lastEnvScan,
+    getLastLLMAction: () => lastLLMAction,
     safeFloor, isValidVec,
     HAZARD_BLOCKS, HOSTILE_MOB_NAMES, BOT_NAME,
     onDamageIncident: handleDamageIncident,
   })
 
-  const llmHealthy = await checkOllama()
+  const llmHealthy = await checkLLM()
   log.info('llm_check', { model: getModelName(), connected: llmHealthy })
   console.log(`[${BOT_NAME}] LLM startup check: ${llmHealthy ? 'ok' : 'unreachable (will still retry on demand)'} (${getModelName()})`)
 
@@ -290,6 +339,15 @@ bot.once('spawn', async () => {
   startPerceptionLoop()
   createFatalDesyncRecovery(bot, liveness, log, (ctx) => recoveryEngine.report('DESYNC', ctx))
   createPositionGuard(bot, liveness, log, recoveryEngine)
+
+  // Periodically probe LLM providers when in degraded mode so recovery happens automatically.
+  setInterval(async () => {
+    if (!llmDegradedMode || llmRunning) return
+    try {
+      const ok = await checkLLM()
+      if (ok) recordLLMSuccess(null)
+    } catch {}
+  }, LLM_DEGRADED_PROBE_MS)
 
   const integrityStart = Date.now()
   const integrityCheck = setInterval(() => {
@@ -710,12 +768,18 @@ const LOW_HUNGER_LLM_COOLDOWN_MS    = 30_000
 const NO_FOOD_LLM_COOLDOWN_MS       = 60_000
 const LOW_HEALTH_LLM_COOLDOWN_MS    = 15_000
 const SILENT_DAMAGE_LLM_COOLDOWN_MS = 10_000
+const WATER_LLM_COOLDOWN_MS         = 15_000
+const FOLLOW_RESUME_LLM_COOLDOWN_MS = 12_000
+const FOLLOW_STUCK_LLM_COOLDOWN_MS  = 15_000
 
 let lastAutonomousAskAt   = 0
 let lastThreatAskAt       = 0
 let lastLowHungerAskAt    = 0
 let lastLowHealthAskAt    = 0
 let lastSilentDamageAskAt = 0
+let lastWaterAskAt        = 0
+let lastFollowResumeAskAt = 0
+let lastFollowStuckAskAt  = 0
 
 function tryAutonomous() {
   if (taskBusy || state.goal !== 'idle') return
@@ -737,7 +801,7 @@ function tryAutonomous() {
     situation: 'autonomous_idle',
     message: msg,
     allowChat: false,
-    priority: LLM_PRIORITY.BACKGROUND,
+    priority: LLM_PRIORITY.AUTONOMOUS,
     dedupeKey: 'autonomous_idle',
     shouldRun: () => !taskBusy && state.goal === 'idle',
   }).catch(err => log.error('autonomous_llm_error', { message: err.message }))
@@ -768,19 +832,43 @@ function startHealthBeacon() {
       envHazards:   lastEnvScan?.hazardSummary  ?? null,
       llmQueueLen:  llmQueue.length,
       llmRunning,
+      llmDegraded:  llmDegradedMode,
       cid:  ctx?.correlationId || null,
     })
   }, 10_000)
 }
 
-// ── Perception Loop ───────────────────────────────────────────────────────────
+// ── Perception Loop (adaptive 3s idle/moving/danger, 6s busy & stationary) ────
 
 const LAVA_ESCAPE_COOLDOWN_MS = 8000
+const PERCEPTION_BUSY_INTERVAL_MS = 6000
 let lastLavaEscapeAt = 0
 
 function startPerceptionLoop() {
+  let lastScanAt = 0
+  let lastScanPos = null
+
   setInterval(() => {
     if (!envPerception) return
+    const now = Date.now()
+    const pos = bot.entity?.position
+    const posValid = isValidVec(pos)
+    const moved = posValid && lastScanPos
+      ? Math.hypot(pos.x - lastScanPos.x, pos.y - lastScanPos.y, pos.z - lastScanPos.z) > 0.3
+      : true
+    const inDanger = Boolean(
+      bot.entity?.isInLava ||
+      bot.entity?.isInWater ||
+      (lastEnvScan?.valid && lastEnvScan.locomotionRisk >= 5)
+    )
+    const minInterval = (taskBusy && !moved && !inDanger)
+      ? PERCEPTION_BUSY_INTERVAL_MS
+      : PERCEPTION_INTERVAL_MS
+
+    if (now - lastScanAt < minInterval) return
+    lastScanAt = now
+    if (posValid) lastScanPos = { x: pos.x, y: pos.y, z: pos.z }
+
     try {
       lastEnvScan = envPerception.scan()
     } catch (e) {
@@ -790,13 +878,27 @@ function startPerceptionLoop() {
 
     if (!lastEnvScan.valid) return
 
-    // Safety reflex for literal lava contact (kills faster than an LLM round-trip)
+    // Lava contact: route to LLM with DANGER priority.
+    // Keep only a minimal physical reflex when HP is critical or bot is idle; never preempt an active task unless HP is critical.
     if (lastEnvScan.feetBlock === 'lava' || lastEnvScan.headBlock === 'lava') {
-      const now = Date.now()
-      if (!taskBusy && now - lastLavaEscapeAt > LAVA_ESCAPE_COOLDOWN_MS) {
+      if (now - lastLavaEscapeAt > LAVA_ESCAPE_COOLDOWN_MS) {
         lastLavaEscapeAt = now
-        log.warn('hazard_detected', { type: 'lava', feetBlock: lastEnvScan.feetBlock })
-        locomotionRecovery.runHazardEscape('lava_immobilization', lastEnvScan, 'auto_lava').catch(() => {})
+        const criticalHp = typeof bot.health === 'number' && bot.health <= 8
+        log.warn('lava_contact_detected', { feetBlock: lastEnvScan.feetBlock, headBlock: lastEnvScan.headBlock, hp: bot.health, criticalHp })
+
+        requestLLMDecision({
+          situation: 'lava_contact',
+          message: `Currently in lava (feet=${lastEnvScan.feetBlock}, head=${lastEnvScan.headBlock}, hp=${bot.health ?? 'unknown'}/20). Decide how to escape immediately.`,
+          allowChat: false,
+          priority: LLM_PRIORITY.DANGER,
+          dedupeKey: 'lava_contact',
+          allowPreempt: criticalHp || !taskBusy,
+        }).catch(err => log.error('lava_llm_error', { message: err.message }))
+
+        if (!taskBusy || criticalHp) {
+          log.warn('lava_reflex', { feetBlock: lastEnvScan.feetBlock, hp: bot.health, criticalHp })
+          locomotionRecovery.runHazardEscape('lava_immobilization', lastEnvScan, 'reflex_lava').catch(() => {})
+        }
       }
     }
 
@@ -808,7 +910,7 @@ function startPerceptionLoop() {
         isEnclosed: lastEnvScan.isEnclosed,
       })
     }
-  }, PERCEPTION_INTERVAL_MS)
+  }, 1000)
 }
 
 const ACTIVITY_TIMEOUT_MS = 5 * 60 * 1000
@@ -818,7 +920,7 @@ function startActivityWatchdog() {
   setInterval(() => {
     const elapsed = Date.now() - state.lastActivityAt
     if (elapsed < ACTIVITY_TIMEOUT_MS) return
-    if (taskBusy || state.goal === 'following' || state.goal === 'resting') {
+    if (taskBusy || state.goal === 'following') {
       state.lastActivityAt = Date.now()
       return
     }
@@ -851,7 +953,7 @@ function startThreatLoop() {
       situation: 'threat_detected',
       message: `Hostile mob detected: ${mob.name} at ${dist}m. HP ${bot.health}/20, food ${bot.food}/20. Decide how to respond.`,
       allowChat: false,
-      priority: LLM_PRIORITY.URGENT,
+      priority: LLM_PRIORITY.THREAT,
       dedupeKey: 'threat_detected',
       allowPreempt: true,
       shouldRun: () => !taskBusy && ['idle', 'exploring'].includes(state.goal),
@@ -865,11 +967,12 @@ function startStateLoop() {
   const hpWatchdog = createHealthIntegrityWatchdog(
     bot, log,
     () => {
+      // Invalid position = entity desync: reconnect only.
       if (!isValidVec(bot.entity?.position)) {
         recoveryEngine.report('DESYNC', { source: 'silent_damage', hp: bot.health })
         return
       }
-      recoveryEngine.report('CRITICAL_HP', { source: 'silent_damage', hp: bot.health })
+      // Valid position = route to LLM only (do NOT also call recoveryEngine.report('CRITICAL_HP')).
       const now = Date.now()
       if (now - lastSilentDamageAskAt >= SILENT_DAMAGE_LLM_COOLDOWN_MS) {
         lastSilentDamageAskAt = now
@@ -877,7 +980,7 @@ function startStateLoop() {
           situation: 'silent_damage',
           message: `HP dropped unexpectedly without a matched damage event (now ${bot.health}/20). Decide how to respond.`,
           allowChat: false,
-          priority: LLM_PRIORITY.URGENT,
+          priority: LLM_PRIORITY.SILENT_DAMAGE,
           dedupeKey: 'silent_damage',
           allowPreempt: true,
         }).catch(err => log.error('silent_damage_llm_error', { message: err.message }))
@@ -906,7 +1009,7 @@ function startStateLoop() {
           situation: 'low_health',
           message: `Health is low (${bot.health.toFixed(1)}/20, food ${bot.food}/20). Decide whether to flee, eat, escape, stop, or keep going.`,
           allowChat: false,
-          priority: LLM_PRIORITY.URGENT,
+          priority: LLM_PRIORITY.LOW_HEALTH,
           dedupeKey: 'low_health',
           allowPreempt: true,
           shouldRun: () => typeof bot.health === 'number' && bot.health <= 8 && bot.health > 0,
@@ -924,7 +1027,7 @@ function startStateLoop() {
           situation: 'low_hunger',
           message: `Hunger is low (${bot.food}/20). Food in inventory: ${hasFood ? 'yes' : 'no'}. Decide what to do.`,
           allowChat: false,
-          priority: LLM_PRIORITY.BACKGROUND,
+          priority: LLM_PRIORITY.LOW_HUNGER,
           dedupeKey: 'low_hunger',
           shouldRun: () => !taskBusy && typeof bot.food === 'number' && bot.food <= 14,
         }).catch(err => log.error('low_hunger_llm_error', { message: err.message }))
@@ -977,7 +1080,8 @@ function startStateLoop() {
 
 // ── Agent Loop (250 ms) ────────────────────────────────────────────────────────
 
-const FOLLOW_BLOCK_GOALS = new Set(['evading', 'fleeing', 'attacking', 'resting'])
+const FOLLOW_BLOCK_GOALS = new Set(['evading', 'fleeing', 'attacking'])
+const JUMP_TASK_GOALS    = new Set(['escaping', 'blind_survival', 'fleeing'])
 
 function startAgentLoop() {
   let prevGoal = 'idle'
@@ -988,13 +1092,25 @@ function startAgentLoop() {
   let stuckCheckTicks = 0
   let lastBotPos = null
   let stuckTicks = 0
+  let wasInWater = false
 
   setInterval(() => {
     liveness.tick()
+    const now = Date.now()
 
     if (state.followTarget && state.goal === 'idle' && !taskBusy && !FOLLOW_BLOCK_GOALS.has(state.goal)) {
-      log.info('follow_auto_resumed', { target: state.followTarget, prevGoal })
-      setGoal('following', { source: 'agent_loop', reason: 'follow_auto_resume' })
+      if (now - lastFollowResumeAskAt >= FOLLOW_RESUME_LLM_COOLDOWN_MS) {
+        lastFollowResumeAskAt = now
+        const tgt = state.followTarget
+        requestLLMDecision({
+          situation: 'follow_resume',
+          message: `You are currently idle while previously following ${tgt}. Decide whether to resume following or do something else.`,
+          allowChat: false,
+          priority: LLM_PRIORITY.AUTONOMOUS,
+          dedupeKey: 'follow_resume',
+          shouldRun: () => Boolean(state.followTarget) && state.goal === 'idle' && !taskBusy,
+        }).catch(err => log.error('follow_resume_llm_error', { message: err.message }))
+      }
     }
 
     lookTick++
@@ -1010,9 +1126,30 @@ function startAgentLoop() {
       }
     }
 
-    if (bot.entity?.isInWater && !taskBusy) {
-      bot.setControlState('jump', true)
+    const inWater = Boolean(bot.entity?.isInWater)
+    if (inWater && !taskBusy) {
+      // Minimal drowning safety reflex only when oxygen is low; otherwise let LLM decide.
+      if (typeof bot.oxygenLevel === 'number' && bot.oxygenLevel < 10) {
+        log.warn('water_reflex', { oxygenLevel: bot.oxygenLevel })
+        bot.setControlState('jump', true)
+      }
+      if (now - lastWaterAskAt >= WATER_LLM_COOLDOWN_MS) {
+        lastWaterAskAt = now
+        requestLLMDecision({
+          situation: 'in_water',
+          message: `You are in water (oxygen=${bot.oxygenLevel ?? 'unknown'}, hp=${bot.health ?? 'unknown'}/20). Decide whether to escape, move, or wait.`,
+          allowChat: false,
+          priority: (typeof bot.oxygenLevel === 'number' && bot.oxygenLevel < 10)
+            ? LLM_PRIORITY.DANGER
+            : LLM_PRIORITY.AUTONOMOUS,
+          dedupeKey: 'in_water',
+          shouldRun: () => Boolean(bot.entity?.isInWater) && !taskBusy,
+        }).catch(err => log.error('water_llm_error', { message: err.message }))
+      }
+    } else if (wasInWater && !inWater && !taskBusy && !JUMP_TASK_GOALS.has(state.goal)) {
+      bot.setControlState('jump', false)
     }
+    wasInWater = inWater
 
     if (state.goal === 'following') {
       const target = getPlayer(state.followTarget)
@@ -1050,11 +1187,20 @@ function startAgentLoop() {
             if (targetDist > 3 && moved < 0.3) {
               stuckTicks++
               if (stuckTicks >= 4) {
-                log.warn('follow_stuck_reset', { targetDist, moved, target: state.followTarget })
-                movement.forceStop('stuck')
-                bot.clearControlStates()
-                movement.follow(target.entity, 2, movement.PRIORITY.LOW, 'follow')
                 stuckTicks = 0
+                if (now - lastFollowStuckAskAt >= FOLLOW_STUCK_LLM_COOLDOWN_MS) {
+                  lastFollowStuckAskAt = now
+                  const tgt = state.followTarget
+                  log.warn('follow_stuck_detected', { targetDist, moved, target: tgt })
+                  requestLLMDecision({
+                    situation: 'follow_stuck',
+                    message: `You appear stuck while following ${tgt} (${targetDist.toFixed(1)}m away, moved ${moved.toFixed(2)}m). Decide whether to escape, stop, or keep following.`,
+                    allowChat: false,
+                    priority: LLM_PRIORITY.AUTONOMOUS,
+                    dedupeKey: 'follow_stuck',
+                    shouldRun: () => state.goal === 'following' && !taskBusy,
+                  }).catch(err => log.error('follow_stuck_llm_error', { message: err.message }))
+                }
               }
             } else {
               stuckTicks = 0
@@ -1158,25 +1304,34 @@ async function requestLLMDecision({
   shouldRun = null,
   allowPreempt = false,
 }) {
-  return withLLMLock(async () => {
+  return withLLMLock(async (signal) => {
     if (shouldRun && !shouldRun()) {
       log.debug('llm_job_skipped_stale', { situation })
-      return null
+      return { skipped: 'stale', situation }
+    }
+
+    if (signal?.aborted) {
+      return { skipped: 'aborted', situation }
     }
 
     const groundedState = getCurrentGroundedState()
     let result = null
 
     try {
-      const raw = await queryLLM(groundedState, situation, message, BOT_NAME)
+      const raw = await queryLLM(groundedState, situation, message, BOT_NAME, { signal })
       result = validateLLMOutput(raw)
       if (!result) {
-        log.warn('llm_output_invalid', { situation, raw })
-        return null
+        recordLLMFailure(situation, 'invalid LLM output schema')
+        return { skipped: 'invalid', situation }
       }
+      recordLLMSuccess(result.action)
     } catch (err) {
-      log.error('llm_error', { situation, message: err.message })
-      return null
+      if (err.externalAbort || signal?.aborted) {
+        log.debug('llm_job_aborted', { situation })
+        return { skipped: 'aborted', situation }
+      }
+      recordLLMFailure(situation, err.message)
+      return { skipped: 'error', situation }
     }
 
     log.info('llm_decision', {
@@ -1191,8 +1346,9 @@ async function requestLLMDecision({
 
     const acted = executeAction(result, sender, groundedState, { allowPreempt })
 
-    // Only emit chat for actual player chat replies; suppress unprompted/autonomous spam
-    if (allowChat && result.say) {
+    // Only emit chat for actual player chat replies AND only if no action was required or it actually executed.
+    const canSay = allowChat && Boolean(result.say) && (result.action === 'none' || acted)
+    if (canSay) {
       safeChat(result.say)
     }
 
@@ -1210,6 +1366,14 @@ async function requestLLMDecision({
 }
 
 async function handleMessage(username, message) {
+  if (llmDegradedMode) {
+    const now = Date.now()
+    if (now - lastDegradedLogAt >= LLM_DEGRADED_LOG_MS) {
+      lastDegradedLogAt = now
+      log.warn('llm_degraded_chat_ignored', { username, consecutiveFailures: llmConsecutiveFailures })
+    }
+    return
+  }
   try {
     await requestLLMDecision({
       situation: 'player_chat',
@@ -1357,7 +1521,7 @@ function executeAction(result, sender, _groundedState, { allowPreempt = false } 
       return launchTask('escaping', tasks.taskEscape, { urgent: true })
 
     case 'build_house_smart':
-      return launchTask('building', tasks.taskBuildHouseSmart)
+      return launchTask('building', () => tasks.taskBuildHouseSmart(result.target))
 
     case 'none':
     default:

@@ -39,13 +39,25 @@ const DIRECTIONS = Object.freeze({
 // ── Module factory ─────────────────────────────────────────────────────────────
 
 module.exports = function createEnvironmentPerception(bot, log) {
-  // hazardMemory: array of { key, type, ts, pos } — oldest-first, evicted by age or length
-  const hazardMemory = []
+  // hazardMemory: Map of coordKey -> { key, type, ts, pos } (insertion-ordered for O(1) lookup and FIFO eviction)
+  const hazardMemory = new Map()
+  let scanBlockCache = null
 
   // ── Block helpers ────────────────────────────────────────────────────────────
 
   function _blockAt(x, y, z) {
-    try { return bot.blockAt(bot.vec3(x, y, z)) } catch { return null }
+    const fx = Math.floor(x)
+    const fy = Math.floor(y)
+    const fz = Math.floor(z)
+    if (scanBlockCache) {
+      const k = `${fx},${fy},${fz}`
+      if (scanBlockCache.has(k)) return scanBlockCache.get(k)
+      let blk = null
+      try { blk = bot.blockAt(bot.vec3(fx, fy, fz)) } catch { blk = null }
+      scanBlockCache.set(k, blk)
+      return blk
+    }
+    try { return bot.blockAt(bot.vec3(fx, fy, fz)) } catch { return null }
   }
 
   function _isAir(block) {
@@ -82,20 +94,25 @@ module.exports = function createEnvironmentPerception(bot, log) {
 
   function _pruneMemory() {
     const cutoff = Date.now() - HAZARD_TTL_MS
-    while (hazardMemory.length > 0 && hazardMemory[0].ts < cutoff) hazardMemory.shift()
+    for (const [k, entry] of hazardMemory) {
+      if (entry.ts < cutoff) hazardMemory.delete(k)
+      else break  // Map preserves insertion order
+    }
   }
 
   function recordHazardPosition(x, y, z, type) {
     const key = _coordKey(x, y, z)
-    if (!hazardMemory.find(e => e.key === key)) {
-      hazardMemory.push({ key, type, ts: Date.now(), pos: { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) } })
-      while (hazardMemory.length > HAZARD_MEMORY_MAX) hazardMemory.shift()
+    if (!hazardMemory.has(key)) {
+      hazardMemory.set(key, { key, type, ts: Date.now(), pos: { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) } })
+      while (hazardMemory.size > HAZARD_MEMORY_MAX) {
+        const oldestKey = hazardMemory.keys().next().value
+        hazardMemory.delete(oldestKey)
+      }
     }
   }
 
   function isKnownHazard(x, y, z) {
-    const key = _coordKey(x, y, z)
-    return hazardMemory.some(e => e.key === key)
+    return hazardMemory.has(_coordKey(x, y, z))
   }
 
   // ── Traversability classifier ────────────────────────────────────────────────
@@ -228,108 +245,134 @@ module.exports = function createEnvironmentPerception(bot, log) {
     const by  = Math.floor(pos.y)
     const bz  = Math.floor(pos.z)
 
-    // Collect hazards in sphere of radius
-    const hazards = []
-    const nearbyBlocksCompact = []
-    let maxSeverity = 0
+    scanBlockCache = new Map()
+    try {
+      // Collect hazards in square radius with early-out for unloaded/missing chunks
+      const hazards = []
+      const nearbyBlocksCompact = []
+      let maxSeverity = 0
+      const chunkLoadedCache = new Map()
 
-    for (let dx = -radius; dx <= radius; dx++) {
-      for (let dy = -2; dy <= 3; dy++) {
+      for (let dx = -radius; dx <= radius; dx++) {
         for (let dz = -radius; dz <= radius; dz++) {
-          if (dx*dx + dz*dz > radius*radius) continue
-          const block = _blockAt(bx+dx, by+dy, bz+dz)
-          if (!block) continue
-          const sev = _hazardSeverity(block)
-          if (sev <= 0) continue
+          const wx = bx + dx
+          const wz = bz + dz
+          const cx = Math.floor(wx / 16)
+          const cz = Math.floor(wz / 16)
+          const cKey = `${cx},${cz}`
+          let hasChunk = chunkLoadedCache.get(cKey)
+          if (hasChunk === undefined) {
+            if (bot.world && typeof bot.world.getColumn === 'function') {
+              try {
+                const col = bot.world.getColumn(cx, cz)
+                hasChunk = Boolean(col)
+              } catch {
+                hasChunk = true
+              }
+            } else {
+              hasChunk = true
+            }
+            chunkLoadedCache.set(cKey, hasChunk)
+          }
+          if (!hasChunk) continue
 
-          const dist = Math.sqrt(dx*dx + dy*dy + dz*dz)
-          hazards.push({
-            type: block.name,
-            hazardClass: _hazardClass(block),
-            severity: sev,
-            dx, dy, dz, dist,
-          })
-          if (sev > maxSeverity) maxSeverity = sev
-          recordHazardPosition(bx+dx, by+dy, bz+dz, _hazardClass(block))
+          for (let dy = -2; dy <= 3; dy++) {
+            const block = _blockAt(wx, by + dy, wz)
+            if (!block || AIR_BLOCKS.has(block.name)) continue
+            const sev = _hazardSeverity(block)
+            if (sev <= 0) continue
 
-          // Compact list (close range only)
-          if (Math.abs(dx) <= 4 && Math.abs(dy) <= 2 && Math.abs(dz) <= 4) {
-            nearbyBlocksCompact.push({ type: block.name, dx, dy, dz })
+            const dist = Math.sqrt(dx * dx + dy * dy + dz * dz)
+            hazards.push({
+              type: block.name,
+              hazardClass: _hazardClass(block),
+              severity: sev,
+              dx, dy, dz, dist,
+            })
+            if (sev > maxSeverity) maxSeverity = sev
+            recordHazardPosition(wx, by + dy, wz, _hazardClass(block))
+
+            // Compact list (close range only)
+            if (Math.abs(dx) <= 4 && Math.abs(dy) <= 2 && Math.abs(dz) <= 4) {
+              nearbyBlocksCompact.push({ type: block.name, dx, dy, dz })
+            }
           }
         }
       }
-    }
 
-    hazards.sort((a, b) => a.dist - b.dist)
+      hazards.sort((a, b) => a.dist - b.dist)
 
-    const standingOn = _blockAt(bx, by-1, bz)
-    const feetBlock  = _blockAt(bx, by,   bz)
-    const headBlock  = _blockAt(bx, by+1, bz)
+      const standingOn = _blockAt(bx, by-1, bz)
+      const feetBlock  = _blockAt(bx, by,   bz)
+      const headBlock  = _blockAt(bx, by+1, bz)
 
-    // Traversability per direction
-    const traversability = {}
-    const dirScores      = {}
-    for (const [key, dir] of Object.entries(DIRECTIONS)) {
-      const result = _classifyDirection(bx, by, bz, dir.dx, dir.dz)
-      traversability[key] = result.label
-      dirScores[key]      = result.score
-    }
+      // Traversability per direction
+      const traversability = {}
+      const dirScores      = {}
+      for (const [key, dir] of Object.entries(DIRECTIONS)) {
+        const result = _classifyDirection(bx, by, bz, dir.dx, dir.dz)
+        traversability[key] = result.label
+        dirScores[key]      = result.score
+      }
 
-    // Escape vector: direction with lowest danger
-    const [bestDir] = Object.entries(dirScores).sort((a, b) => a[1] - b[1])
-    const escapeDir  = DIRECTIONS[bestDir[0]]
-    const escapeVector = {
-      direction: bestDir[0],
-      label:     escapeDir.label,
-      dx:        escapeDir.dx,
-      dz:        escapeDir.dz,
-      score:     bestDir[1],
-    }
+      // Escape vector: direction with lowest danger
+      const [bestDir] = Object.entries(dirScores).sort((a, b) => a[1] - b[1])
+      const escapeDir  = DIRECTIONS[bestDir[0]]
+      const escapeVector = {
+        direction: bestDir[0],
+        label:     escapeDir.label,
+        dx:        escapeDir.dx,
+        dz:        escapeDir.dz,
+        score:     bestDir[1],
+      }
 
-    // Enclosed: 3+ directions lethal/blocked
-    const blockedDirs = Object.values(traversability).filter(v =>
-      ['blocked','unsafe_lava','unsafe_fire','hazardous'].includes(v)
-    ).length
-    const isEnclosed = blockedDirs >= 3
+      // Enclosed: 3+ directions lethal/blocked
+      const blockedDirs = Object.values(traversability).filter(v =>
+        ['blocked','unsafe_lava','unsafe_fire','hazardous'].includes(v)
+      ).length
+      const isEnclosed = blockedDirs >= 3
 
-    const cliff = _detectCliff(bx, by, bz)
+      const cliff = _detectCliff(bx, by, bz)
 
-    const locomotionRisk = _computeRisk({ maxSeverity, isEnclosed, cliff, traversability,
-                                           feetBlock, headBlock, standingOn })
-    const stuckClass     = _classifyStuck({ feetBlock, headBlock, hazards, traversability, locomotionRisk })
-    const hazardSummary  = _hazardSummary(hazards)
+      const locomotionRisk = _computeRisk({ maxSeverity, isEnclosed, cliff, traversability,
+                                             feetBlock, headBlock, standingOn })
+      const stuckClass     = _classifyStuck({ feetBlock, headBlock, hazards, traversability, locomotionRisk })
+      const hazardSummary  = _hazardSummary(hazards)
 
-    const result = {
-      valid:               true,
-      hazards:             hazards.slice(0, 8),
-      hazardSummary,
-      traversability,
-      escapeVector,
-      standingOn:          standingOn?.name || 'unknown',
-      feetBlock:           feetBlock?.name  || 'air',
-      headBlock:           headBlock?.name  || 'air',
-      locomotionRisk,
-      isEnclosed,
-      cliffNearby:         cliff.hasCliff,
-      cliffDirection:      cliff.label,
-      stuckClass,
-      nearbyBlocksCompact: nearbyBlocksCompact.slice(0, 12),
-      hazardMemorySize:    hazardMemory.length,
-    }
-
-    if (hazards.length > 0 || isEnclosed || cliff.hasCliff) {
-      log.info('environment_scan', {
-        hazardCount:   hazards.length,
-        closest:       hazards[0] ? `${hazards[0].type}@(${hazards[0].dx},${hazards[0].dy},${hazards[0].dz})` : null,
+      const result = {
+        valid:               true,
+        hazards:             hazards.slice(0, 8),
+        hazardSummary,
+        traversability,
+        escapeVector,
+        standingOn:          standingOn?.name || 'unknown',
+        feetBlock:           feetBlock?.name  || 'air',
+        headBlock:           headBlock?.name  || 'air',
         locomotionRisk,
         isEnclosed,
-        cliffNearby:   cliff.hasCliff,
-        escapeDir:     escapeVector.direction,
+        cliffNearby:         cliff.hasCliff,
+        cliffDirection:      cliff.label,
         stuckClass,
-      })
-    }
+        nearbyBlocksCompact: nearbyBlocksCompact.slice(0, 12),
+        hazardMemorySize:    hazardMemory.size,
+      }
 
-    return result
+      if (hazards.length > 0 || isEnclosed || cliff.hasCliff) {
+        log.info('environment_scan', {
+          hazardCount:   hazards.length,
+          closest:       hazards[0] ? `${hazards[0].type}@(${hazards[0].dx},${hazards[0].dy},${hazards[0].dz})` : null,
+          locomotionRisk,
+          isEnclosed,
+          cliffNearby:   cliff.hasCliff,
+          escapeDir:     escapeVector.direction,
+          stuckClass,
+        })
+      }
+
+      return result
+    } finally {
+      scanBlockCache = null
+    }
   }
 
   // ── LLM context string ───────────────────────────────────────────────────────
@@ -374,11 +417,11 @@ module.exports = function createEnvironmentPerception(bot, log) {
       cliffDirection:      null,
       stuckClass:          'unknown',
       nearbyBlocksCompact: [],
-      hazardMemorySize:    hazardMemory.length,
+      hazardMemorySize:    hazardMemory.size,
     }
   }
 
-  function getHazardMemory() { return [...hazardMemory] }
+  function getHazardMemory() { return Array.from(hazardMemory.values()) }
 
   return { scan, getLLMContext, recordHazardPosition, isKnownHazard, getHazardMemory }
 }

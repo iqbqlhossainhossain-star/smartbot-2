@@ -8,6 +8,8 @@
 //   LLM_MODELS           — comma-separated fallback model ids (overrides FEATHERLESS_MODEL)
 //   LLM_API_KEYS         — optional comma-separated API keys aligned by index with providers
 //   LLM_TIMEOUT_MS       — optional per-request timeout in ms
+//   LLM_LOCAL_HINTS      — optional comma-separated hostnames/substrings treated as local
+//   LLM_FORCE_THINK_OFF  — set to 1 to force reasoning_effort: 'none' on all providers
 
 'use strict'
 
@@ -49,16 +51,29 @@ function toModelsUrl(chatUrl) {
   return chatUrl.replace(/\/chat\/completions$/i, '/models')
 }
 
+let lastProviderTableSig = null
+let warnedKeyMismatch    = false
+
 function isLocalUrl(url) {
   try {
     const host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, '')
-    return host === 'localhost' ||
+    if (
+      host === 'localhost' ||
       host === '127.0.0.1' ||
       host === '::1' ||
       host.startsWith('10.') ||
       host.startsWith('192.168.') ||
       /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-      host.endsWith('.local')
+      host.endsWith('.local') ||
+      host.includes('ollama')
+    ) {
+      return true
+    }
+    const hints = splitCsv(process.env.LLM_LOCAL_HINTS).map(h => h.toLowerCase())
+    if (hints.some(h => host === h || host.includes(h))) {
+      return true
+    }
+    return false
   } catch {
     return false
   }
@@ -66,6 +81,12 @@ function isLocalUrl(url) {
 
 function isQwenModel(model) {
   return /qwen/i.test(String(model || ''))
+}
+
+function shouldDisableThinking(provider) {
+  const force = String(process.env.LLM_FORCE_THINK_OFF || '').trim().toLowerCase()
+  if (force === '1' || force === 'true') return true
+  return Boolean(provider.local && isQwenModel(provider.model))
 }
 
 function getProviders() {
@@ -77,18 +98,53 @@ function getProviders() {
   const models = envModels.length ? envModels : [(process.env.FEATHERLESS_MODEL || DEFAULT_MODEL).trim()]
   const fallbackKey = (process.env.FEATHERLESS_API_KEY || process.env.LLM_API_KEY || '').trim()
 
-  const count = Math.max(urls.length, models.length)
-  const list = []
+  const pairs = []
   const seen = new Set()
 
-  for (let i = 0; i < count; i++) {
-    const url    = urls[Math.min(i, urls.length - 1)]
-    const model  = models[Math.min(i, models.length - 1)]
-    const apiKey = (envKeys[i] !== undefined && envKeys[i] !== '') ? envKeys[i] : fallbackKey
-    const id     = `${url}::${model}`
-    if (seen.has(id)) continue
+  const pushPair = (url, model) => {
+    const id = `${url}::${model}`
+    if (seen.has(id)) return
     seen.add(id)
-    list.push({ id, url, model, apiKey, local: isLocalUrl(url) })
+    pairs.push({ id, url, model })
+  }
+
+  if (urls.length === 1 && models.length > 1) {
+    // Single URL with many models: round-robin all models on that URL
+    for (const model of models) pushPair(urls[0], model)
+  } else if (urls.length > 1 && models.length === 1) {
+    // Single model fallback across multiple URLs
+    for (const url of urls) pushPair(url, models[0])
+  } else if (urls.length === models.length) {
+    // Matching lengths: pair by index
+    for (let i = 0; i < urls.length; i++) pushPair(urls[i], models[i])
+  } else {
+    // Differing lengths (both > 1): build cartesian product
+    for (const url of urls) {
+      for (const model of models) pushPair(url, model)
+    }
+  }
+
+  const keysMatch = envKeys.length === pairs.length
+  if (envKeys.length > 0 && !keysMatch && !warnedKeyMismatch) {
+    warnedKeyMismatch = true
+    console.warn(`[llm] LLM_API_KEYS length (${envKeys.length}) does not match resolved provider count (${pairs.length}); using fallback key`)
+  }
+
+  const list = pairs.map((p, i) => ({
+    id: p.id,
+    url: p.url,
+    model: p.model,
+    apiKey: (keysMatch && envKeys[i] !== '') ? envKeys[i] : fallbackKey,
+    local: isLocalUrl(p.url),
+  }))
+
+  const sig = list.map(p => `${p.url}|${p.model}|${p.local}|${Boolean(p.apiKey)}`).join(';;')
+  if (sig !== lastProviderTableSig) {
+    lastProviderTableSig = sig
+    console.log(`[llm] Resolved ${list.length} provider(s):`)
+    list.forEach((p, i) => {
+      console.log(`[llm]   [${i}] ${p.url} | model=${p.model} | local=${p.local} | key=${p.apiKey ? 'yes' : 'no'} | thinkOff=${shouldDisableThinking(p)}`)
+    })
   }
 
   return list
@@ -262,7 +318,7 @@ details: ${incomingMessage || '(none)'}
 - "eat_food"          — eat food from inventory (food in inventory: ${hasFood ? 'yes' : 'no'}).
 - "flee"              — run away from nearby hostile mobs.
 - "escape"            — climb/dig out when trapped, enclosed, underground, or in a hazard.
-- "build_house_smart" — build a shelter (gathers wood and crafts planks automatically if needed).
+- "build_house_smart" — build a shelter (gathers wood and crafts planks automatically if needed; optional "target" blueprint e.g. "7x5x4 oak_planks cobblestone south" or JSON {"width":7,"depth":5,"height":4,"wall":"oak_planks","roof":"cobblestone","door":"south"}).
 - "none"              — no mechanical action needed (talking, answering, declining, waiting).
 
 === STRICT JSON OUTPUT CONTRACT ===
@@ -340,9 +396,16 @@ function parseJSON(text) {
   return null
 }
 
-async function fetchCompletion(provider, messages, { includeResponseFormat = true, includeReasoningEffort = true, maxTokens = 300 } = {}) {
+async function fetchCompletion(provider, messages, { includeResponseFormat = true, includeReasoningEffort = true, maxTokens = 300, signal = null, timeoutMs: overrideTimeoutMs = null } = {}) {
   if (!provider.local && !provider.apiKey) {
     throw Object.assign(new Error(`Missing API key for ${provider.url}`), { code: 'NO_API_KEY', status: 401 })
+  }
+
+  if (signal?.aborted) {
+    const abortErr = new Error('LLM request aborted by caller')
+    abortErr.name = 'AbortError'
+    abortErr.externalAbort = true
+    throw abortErr
   }
 
   const body = {
@@ -357,8 +420,8 @@ async function fetchCompletion(provider, messages, { includeResponseFormat = tru
     body.response_format = { type: 'json_object' }
   }
 
-  // Only pass reasoning_effort: 'none' for local Qwen models to avoid thinking-mode stalls.
-  if (includeReasoningEffort && provider.local && isQwenModel(provider.model)) {
+  // Pass reasoning_effort: 'none' only for local Qwen (or ollama/LLM_LOCAL_HINTS) or when LLM_FORCE_THINK_OFF=1.
+  if (includeReasoningEffort && shouldDisableThinking(provider)) {
     body.reasoning_effort = 'none'
   }
 
@@ -371,8 +434,10 @@ async function fetchCompletion(provider, messages, { includeResponseFormat = tru
   }
 
   const controller = new AbortController()
-  const timeoutMs = getTimeoutMs(provider)
+  const timeoutMs = overrideTimeoutMs != null ? overrideTimeoutMs : getTimeoutMs(provider)
   const timer = setTimeout(() => controller.abort(), timeoutMs)
+  const onExternalAbort = () => controller.abort()
+  if (signal) signal.addEventListener('abort', onExternalAbort, { once: true })
 
   try {
     const res = await fetch(provider.url, {
@@ -394,37 +459,54 @@ async function fetchCompletion(provider, messages, { includeResponseFormat = tru
 
     const data = await res.json()
     return data?.choices?.[0]?.message?.content ?? ''
+  } catch (err) {
+    if (signal?.aborted) {
+      const abortErr = new Error('LLM request aborted by caller')
+      abortErr.name = 'AbortError'
+      abortErr.externalAbort = true
+      throw abortErr
+    }
+    throw err
   } finally {
     clearTimeout(timer)
+    if (signal) signal.removeEventListener('abort', onExternalAbort)
   }
 }
 
-async function callProviderWithCompatibility(provider, messages, maxTokens) {
+async function callProviderWithCompatibility(provider, messages, maxTokens, signal = null) {
   try {
     return await fetchCompletion(provider, messages, {
       includeResponseFormat: true,
       includeReasoningEffort: true,
       maxTokens,
+      signal,
     })
   } catch (err) {
-    // Some OpenAI-compatible endpoints reject response_format or reasoning_effort with HTTP 400.
+    if (err.externalAbort || signal?.aborted) throw err
+
+    // Only retry without optional fields when HTTP 400 specifically mentions them.
     if (err.status === 400) {
       const lower = String(err.body || err.message || '').toLowerCase()
-      const dropFormat = lower.includes('response_format') || lower.includes('json_object') || lower.includes('unsupported')
-      const dropEffort = lower.includes('reasoning_effort') || lower.includes('reasoning') || lower.includes('unknown')
-      if (dropFormat || dropEffort || (provider.local && isQwenModel(provider.model))) {
+      const mentionsFormat = lower.includes('response_format') || lower.includes('json_object')
+      const mentionsEffort = lower.includes('reasoning_effort')
+      const mentionsUnsupported = lower.includes('unsupported') || lower.includes('unknown field') || lower.includes('unrecognized field')
+      if (mentionsFormat || mentionsEffort || mentionsUnsupported) {
+        console.warn(`[llm] HTTP 400 optional-field retry on ${provider.url} (${provider.model}): ${err.message}`)
         return fetchCompletion(provider, messages, {
-          includeResponseFormat: false, // safest fallback drops optional format flags
-          includeReasoningEffort: false,
+          includeResponseFormat: mentionsFormat ? false : !mentionsUnsupported,
+          includeReasoningEffort: mentionsEffort ? false : !mentionsUnsupported,
           maxTokens,
+          signal,
         })
       }
+      console.warn(`[llm] HTTP 400 non-recoverable on ${provider.url} (${provider.model}), failing over without retry: ${err.message}`)
     }
     throw err
   }
 }
 
-async function queryLLM(groundedState, situationType, incomingMessage, botName = 'Ember') {
+async function queryLLM(groundedState, situationType, incomingMessage, botName = 'Ember', options = {}) {
+  const signal = options?.signal || null
   const providers = getProviders()
   if (providers.length === 0) {
     throw new Error('No LLM providers configured')
@@ -441,6 +523,13 @@ async function queryLLM(groundedState, situationType, incomingMessage, botName =
   const errors = []
 
   for (const { provider, idx } of ordered) {
+    if (signal?.aborted) {
+      const abortErr = new Error('LLM request aborted by caller')
+      abortErr.name = 'AbortError'
+      abortErr.externalAbort = true
+      throw abortErr
+    }
+
     if (!provider.local && !provider.apiKey) {
       errors.push(`${provider.url} (${provider.model}): missing API key`)
       setCooldown(provider.id, COOLDOWN_AUTH_MS)
@@ -448,12 +537,18 @@ async function queryLLM(groundedState, situationType, incomingMessage, botName =
     }
 
     try {
-      let content = await callProviderWithCompatibility(provider, baseMessages, 300)
+      let content = await callProviderWithCompatibility(provider, baseMessages, 300, signal)
       let parsed  = parseJSON(content)
       let valid   = validateLLMOutput(parsed)
 
       // One focused retry on the same healthy provider if JSON/schema was malformed.
       if (!valid) {
+        if (signal?.aborted) {
+          const abortErr = new Error('LLM request aborted by caller')
+          abortErr.name = 'AbortError'
+          abortErr.externalAbort = true
+          throw abortErr
+        }
         const retryMessages = [
           ...baseMessages,
           { role: 'assistant', content: String(content || '').slice(0, 300) || '{}' },
@@ -462,7 +557,7 @@ async function queryLLM(groundedState, situationType, incomingMessage, botName =
             content: 'Invalid output. Reply with ONLY one valid JSON object containing keys: decision, reason, action, say, and optional target.',
           },
         ]
-        content = await callProviderWithCompatibility(provider, retryMessages, 320)
+        content = await callProviderWithCompatibility(provider, retryMessages, 320, signal)
         parsed  = parseJSON(content)
         valid   = validateLLMOutput(parsed)
       }
@@ -478,6 +573,9 @@ async function queryLLM(groundedState, situationType, incomingMessage, botName =
       lastModelUsed = provider.model
       return valid
     } catch (err) {
+      if (err.externalAbort || signal?.aborted) {
+        throw err
+      }
       const status = err.status || 0
       if (status === 429) {
         setCooldown(provider.id, err.retryAfterMs || COOLDOWN_RATE_LIMIT_MS)
@@ -496,40 +594,92 @@ async function queryLLM(groundedState, situationType, incomingMessage, botName =
   throw new Error(`All LLM providers failed (${errors.length}): ${errors[0] || 'unknown error'}`)
 }
 
-// Health check across configured providers. Returns true if at least one responds.
-// Name kept as `checkOllama` for compatibility with bot.js.
-async function checkOllama() {
+const HEALTH_CHECK_TOTAL_BUDGET_MS = 8000
+const HEALTH_CHECK_STEP_MS = 3000
+
+async function pingChatCompletion(provider, timeoutMs) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const content = await fetchCompletion(
+      provider,
+      [{ role: 'user', content: 'ping' }],
+      {
+        includeResponseFormat: false,
+        includeReasoningEffort: true,
+        maxTokens: 5,
+        signal: controller.signal,
+        timeoutMs,
+      }
+    )
+    return content !== null && content !== undefined
+  } catch (e) {
+    console.warn(`[llm] health chat ping failed (${provider.url}, ${provider.model}): ${e.name === 'AbortError' ? 'timeout' : e.message}`)
+    return false
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+// Health check across configured providers bounded to an 8s total budget.
+// Tries /models first (~3s), then verifies chat completions with a tiny ping (max_tokens: 5).
+async function checkLLM() {
   const providers = getProviders()
   if (providers.length === 0) {
     console.error('[llm] No LLM providers configured — check .env')
     return false
   }
 
+  const deadline = Date.now() + HEALTH_CHECK_TOTAL_BUDGET_MS
+
   for (let i = 0; i < providers.length; i++) {
+    const remaining = deadline - Date.now()
+    if (remaining < 400) {
+      console.warn('[llm] health check budget exhausted')
+      break
+    }
+
     const provider = providers[i]
     if (!provider.local && !provider.apiKey) continue
 
+    const modelsTimeout = Math.min(HEALTH_CHECK_STEP_MS, remaining)
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 5000)
+    const timer = setTimeout(() => controller.abort(), modelsTimeout)
+    let shouldPingChat = false
+
     try {
       const headers = { 'User-Agent': USER_AGENT }
       if (provider.apiKey) headers['Authorization'] = `Bearer ${provider.apiKey}`
       const res = await fetch(toModelsUrl(provider.url), { headers, signal: controller.signal })
       if (res.ok) {
+        shouldPingChat = true
+      } else if (res.status === 404 || res.status === 405) {
+        shouldPingChat = true
+      } else {
+        console.warn(`[llm] health check ${provider.url}: HTTP ${res.status}`)
+      }
+    } catch (e) {
+      console.warn(`[llm] health check /models error (${provider.url}): ${e.name === 'AbortError' ? 'timeout' : e.message}`)
+      shouldPingChat = true
+    } finally {
+      clearTimeout(timer)
+    }
+
+    if (shouldPingChat) {
+      const pingRemaining = deadline - Date.now()
+      if (pingRemaining < 400) break
+      const ok = await pingChatCompletion(provider, Math.min(HEALTH_CHECK_STEP_MS, pingRemaining))
+      if (ok) {
         activeIndex = i
         lastModelUsed = provider.model
         return true
       }
-      // Some OpenAI-compatible proxies do not expose /models (404/405); keep checking others
-      console.warn(`[llm] health check ${provider.url}: HTTP ${res.status}`)
-    } catch (e) {
-      console.warn(`[llm] health check error (${provider.url}): ${e.name === 'AbortError' ? 'timeout' : e.message}`)
-    } finally {
-      clearTimeout(timer)
     }
   }
   return false
 }
+
+const checkOllama = checkLLM
 
 function getModelName() {
   if (lastModelUsed) return lastModelUsed
@@ -541,14 +691,18 @@ function resetProviderState() {
   activeIndex = 0
   lastModelUsed = null
   cooldowns.clear()
+  lastProviderTableSig = null
+  warnedKeyMismatch = false
 }
 
 module.exports = {
   queryLLM,
+  checkLLM,
   checkOllama,
   getModelName,
   buildPrompt,
   parseJSON,
   getProviders,
+  shouldDisableThinking,
   resetProviderState,
 }

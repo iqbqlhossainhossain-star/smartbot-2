@@ -272,11 +272,8 @@ module.exports = function createRecoveryEngine(deps) {
         break
 
       case CLASSES.IDLE:
-        if (level === 1) {
-          state.idleTicks = 999  // trigger autonomous decision on next state tick
-        } else {
-          if (!getTaskContext().taskBusy) runTask('exploring', taskExplore)
-        }
+        // Route idle escalation to the LLM autonomous loop instead of hardcoding explore.
+        state.idleTicks = 999
         break
 
       case CLASSES.ENTITY:
@@ -291,15 +288,14 @@ module.exports = function createRecoveryEngine(deps) {
   }
 
   // The single owner of bot.quit(). Writes the exit reason up front (so botSupervisor
-  // applies the right backoff even if bot.on('end') doesn't run cleanly), announces
-  // in-game, then quits after a short defer.
+  // applies the right backoff even if bot.on('end') doesn't run cleanly), logs the
+  // reconnect event (no hardcoded chat), then quits after a short defer.
   function _quitSafely(cls, level, context) {
     if (quitPending) return
     quitPending = true
     const isDesync = cls === CLASSES.DESYNC
     log.error('recovery_reconnect', { class: cls, level, ...context })
     try { if (writeExitReason) writeExitReason(isDesync ? 'entity_desync' : 'stuck_reconnect') } catch {}
-    try { bot.chat(isDesync ? 'Entity desync — reconnecting.' : 'Stuck — reconnecting.') } catch {}
     setTimeout(() => {
       try { bot.quit() } catch { process.exit(0) }
     }, 500)

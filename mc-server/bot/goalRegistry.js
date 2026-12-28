@@ -24,7 +24,7 @@ module.exports = function createGoalRegistry(state, getOwnership, log) {
 
     // Invariant: goal should not be set to a task name when no task is active
     // (source 'task_start' is exempt — taskBusy is set the line before setGoal is called)
-    if (name !== 'idle' && name !== 'following' && name !== 'resting' &&
+    if (name !== 'idle' && name !== 'following' &&
         source !== 'task_start' && !taskBusy) {
       log.warn('invariant_violation', {
         violation: 'task_goal_without_active_task',

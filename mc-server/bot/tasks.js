@@ -26,7 +26,20 @@ module.exports = function createTasks(deps) {
     anger,
     BOT_NAME,
     getLastEnvScan, getEnvPerception, getLocomotionRecovery,
+    onWorldEvent,
   } = deps
+
+  const notifyWorldEvent = (eventKey, details, opts) => {
+    if (typeof onWorldEvent === 'function') {
+      try { onWorldEvent(eventKey, details, opts) } catch {}
+    }
+  }
+
+  const RARE_ORES = new Set([
+    'diamond_ore', 'deepslate_diamond_ore',
+    'emerald_ore', 'deepslate_emerald_ore',
+    'ancient_debris',
+  ])
 
   // Silence all task narration ("Got wood.", "Fighting zombie.", etc.)
   const safeChat = () => {}
@@ -373,6 +386,7 @@ module.exports = function createTasks(deps) {
           safeChat(`Crafted ${itemName}.`)
           log.info('craft_success', { item: normalized, table: false, before: beforeCount, after })
           rememberEvent(memory, 'crafted', { item: itemName })
+          notifyWorldEvent(`crafted:${normalized}`, `Crafted ${normalized}.`, { moodEvent: 'crafted' })
           return
         }
         if (after > beforeCount && !consumed) {
@@ -443,6 +457,7 @@ module.exports = function createTasks(deps) {
         safeChat(`Crafted ${itemName}.`)
         log.info('craft_success', { item: normalized, table: true, before: beforeCount, after })
         rememberEvent(memory, 'crafted', { item: itemName })
+        notifyWorldEvent(`crafted:${normalized}`, `Crafted ${normalized}.`, { moodEvent: 'crafted' })
       } else if (after > beforeCount && !consumed) {
         log.error('craft_phantom', { item: normalized, table: true, beforeCount, after })
         phantomCraftBlocklist.set(normalized, Date.now() + PHANTOM_BLOCK_MS)
@@ -541,6 +556,9 @@ module.exports = function createTasks(deps) {
         mined++
         consecutiveFailures = 0
         log.info('mined', { block: target, count: mined })
+        if (RARE_ORES.has(target)) {
+          notifyWorldEvent(`found:${target}`, `Mined rare ore: ${target}.`, { moodEvent: 'found_rare_ore' })
+        }
       } catch (e) {
         consecutiveFailures++
         log.error('mine_exception', { block: target, message: e.message, attempt: consecutiveFailures })
@@ -589,6 +607,7 @@ module.exports = function createTasks(deps) {
       log.info('eat_success', { food: food.name, hungerBefore, hungerAfter: bot.food })
       safeChat(`Ate ${food.name.replace(/_/g, ' ')}.`)
       rememberEvent(memory, 'ate', { food: food.name })
+      notifyWorldEvent('ate_food', `Ate ${food.name}.`, { moodEvent: 'ate_food', skipLLM: true })
     } catch (e) {
       log.error('eat_exception', { food: food.name, message: e.message })
       safeChat(`Couldn't eat: ${e.message.slice(0, 50)}`)
@@ -613,7 +632,11 @@ module.exports = function createTasks(deps) {
     await safeAttack(bot, mob, { maxMs: 10_000, label: mob.name })
 
     if (mob.isValid) safeChat('Got away.')
-    else            { safeChat(`${mob.name} down.`); rememberEvent(memory, 'killed_mob', { name: mob.name }) }
+    else {
+      safeChat(`${mob.name} down.`)
+      rememberEvent(memory, 'killed_mob', { name: mob.name })
+      notifyWorldEvent(`killed:${mob.name}`, `Killed ${mob.name}.`, { moodEvent: 'killed_mob' })
+    }
   }
 
   async function taskAttackPlayer(entity, username) {
@@ -879,6 +902,8 @@ module.exports = function createTasks(deps) {
       wallBlock: null,  // null = auto-pick available planks
       roofBlock: null,  // null = same as wallBlock
       doorSide: 'north',
+      lighting: 0,      // torches to place inside
+      storage: 0,       // chests to place inside
     }
     if (!raw || typeof raw !== 'string') return defaults
     const trimmed = raw.trim()
@@ -889,9 +914,11 @@ module.exports = function createTasks(deps) {
       try {
         const obj = JSON.parse(trimmed)
         if (obj && typeof obj === 'object') {
-          if (obj.width != null)  bp.width  = clampInt(obj.width, 3, 11, defaults.width)
-          if (obj.depth != null)  bp.depth  = clampInt(obj.depth, 3, 11, defaults.depth)
-          if (obj.height != null) bp.height = clampInt(obj.height, 2, 6, defaults.height)
+          if (obj.width != null)    bp.width    = clampInt(obj.width, 3, 11, defaults.width)
+          if (obj.depth != null)    bp.depth    = clampInt(obj.depth, 3, 11, defaults.depth)
+          if (obj.height != null)   bp.height   = clampInt(obj.height, 2, 6, defaults.height)
+          if (obj.lighting != null) bp.lighting = clampInt(obj.lighting, 0, 4, 0)
+          if (obj.storage != null)  bp.storage  = clampInt(obj.storage, 0, 4, 0)
           if (typeof obj.wall === 'string') bp.wallBlock = obj.wall.replace(/ /g, '_').toLowerCase()
           if (typeof obj.wallBlock === 'string') bp.wallBlock = obj.wallBlock.replace(/ /g, '_').toLowerCase()
           if (typeof obj.roof === 'string') bp.roofBlock = obj.roof.replace(/ /g, '_').toLowerCase()
@@ -971,7 +998,17 @@ module.exports = function createTasks(deps) {
     const maxZ = minZ + bp.depth - 1
 
     const origin = bot.entity.position.floored().offset(0, 0, -Math.max(4, halfD + 3))
-    log.info('build_house_start', { origin: safeFloor(origin), width: bp.width, depth: bp.depth, height: bp.height, wallName, roofName, doorSide: bp.doorSide })
+    log.info('build_house_start', {
+      origin: safeFloor(origin),
+      width: bp.width,
+      depth: bp.depth,
+      height: bp.height,
+      wallName,
+      roofName,
+      doorSide: bp.doorSide,
+      lighting: bp.lighting,
+      storage: bp.storage,
+    })
 
     let outOfBlocks = false
 
@@ -1006,9 +1043,42 @@ module.exports = function createTasks(deps) {
       }
     }
 
+    // Optional interior lighting (torches) — best-effort if present in inventory
+    if (!outOfBlocks && bp.lighting > 0 && countInInv(['torch']) > 0) {
+      const torchSpots = [
+        [minX + 1, 2, minZ + 1],
+        [maxX - 1, 2, minZ + 1],
+        [minX + 1, 2, maxZ - 1],
+        [maxX - 1, 2, maxZ - 1],
+      ]
+      let placed = 0
+      for (const [tx, ty, tz] of torchSpots) {
+        if (placed >= bp.lighting || countInInv(['torch']) === 0) break
+        const ok = await placeBlockAt(origin.offset(tx, ty, tz), 'torch')
+        if (ok) placed++
+      }
+    }
+
+    // Optional interior storage (chests) — best-effort if present in inventory
+    if (!outOfBlocks && bp.storage > 0 && countInInv(['chest']) > 0) {
+      const chestSpots = [
+        [minX + 1, 1, maxZ - 1],
+        [minX + 2, 1, maxZ - 1],
+        [maxX - 1, 1, maxZ - 1],
+        [maxX - 2, 1, maxZ - 1],
+      ]
+      let placed = 0
+      for (const [cx, cy, cz] of chestSpots) {
+        if (placed >= bp.storage || countInInv(['chest']) === 0) break
+        const ok = await placeBlockAt(origin.offset(cx, cy, cz), 'chest')
+        if (ok) placed++
+      }
+    }
+
     if (!outOfBlocks) {
       rememberLocation(memory, 'house', origin)
       rememberEvent(memory, 'built_house', { width: bp.width, depth: bp.depth, height: bp.height, wall: wallName, roof: roofName })
+      notifyWorldEvent('built:house', `Finished building ${bp.width}x${bp.depth}x${bp.height} house (${wallName}).`, { moodEvent: 'built' })
     }
   }
 

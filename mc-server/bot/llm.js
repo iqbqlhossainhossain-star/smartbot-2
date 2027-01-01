@@ -209,6 +209,7 @@ function buildPrompt(groundedState, situationType, incomingMessage, botName = 'E
     self = {},
     gameMode = 'survival',
     inventory = [],
+    inventoryTotalItems = 0,
     nearbyBlocks = [],
     entities = [],
     hostileMobs = [],
@@ -216,6 +217,12 @@ function buildPrompt(groundedState, situationType, incomingMessage, botName = 'E
     knownLocations = [],
     anger = [],
     environment = null,
+    mood = null,
+    relationships = {},
+    currentPlayer = null,
+    novelty = null,
+    physicalReflexFlags = null,
+    allowChat = false,
   } = groundedState || {}
 
   const busy         = Boolean(groundedState?.busy ?? self.busy)
@@ -223,6 +230,7 @@ function buildPrompt(groundedState, situationType, incomingMessage, botName = 'E
   const followTarget = groundedState?.followTarget ?? self.followTarget ?? 'none'
   const isCreative   = gameMode === 'creative'
   const isChat       = CHAT_SITUATIONS.has(situationType)
+  const isWorldEvent = situationType === 'world_event'
 
   const hpVal     = typeof self.hp === 'number' ? self.hp : null
   const foodVal   = typeof self.food === 'number' ? self.food : null
@@ -230,14 +238,36 @@ function buildPrompt(groundedState, situationType, incomingMessage, botName = 'E
   const foodLabel = foodVal == null ? 'unknown' : foodVal <= 6 ? 'STARVING' : foodVal <= 14 ? 'hungry' : 'fed'
   const posStr    = self.pos ? `(${self.pos.x}, ${self.pos.y}, ${self.pos.z})` : 'unknown/desynced'
 
-  const invStr    = inventory.length > 0 ? inventory.join(', ') : 'empty'
-  const blocksStr = nearbyBlocks.slice(0, 10).map(b => `${b.type}@${b.dist}m`).join(', ') || 'none'
+  const invStr    = inventory.length > 0 ? `${inventory.join(', ')} (total: ${inventoryTotalItems})` : 'empty'
+  const blocksStr = nearbyBlocks.slice(0, 12).map(b => `${b.type}@${b.dist}m${b.count > 1 ? `(x${b.count})` : ''}`).join(', ') || 'none'
   const entStr    = entities.map(e => `${e.name}@${e.dist}m`).join(', ') || 'none'
   const mobStr    = hostileMobs.map(m => `${m.name}@${m.dist}m`).join(', ') || 'none'
   const locsStr   = knownLocations.map(l => `${l.name}=(${l.pos.x},${l.pos.y},${l.pos.z})`).join(' | ') || 'none'
   const relStr    = anger.length > 0
     ? anger.map(a => `${a.name}(level:${a.level},hits:${a.count || 0}${a.reason ? `,last:${a.reason}` : ''})`).join(', ')
     : 'none'
+
+  const moodStr = mood
+    ? `${mood.label} (valence:${mood.valence}, arousal:${mood.arousal}, energy:${mood.energy}${mood.flags?.length ? `, flags:[${mood.flags.join(',')}]` : ''})`
+    : 'calm'
+
+  const curPlayerStr = currentPlayer
+    ? `${currentPlayer.username} (trust:${currentPlayer.trust}, respect:${currentPlayer.respect}, tags:[${(currentPlayer.tags || []).join(',')}]${currentPlayer.recentNotes?.length ? `, notes:"${currentPlayer.recentNotes.join(' | ')}"` : ''})`
+    : 'none'
+
+  const relMapEntries = Object.entries(relationships || {})
+  const longRelStr = relMapEntries.length > 0
+    ? relMapEntries.slice(0, 6).map(([u, r]) => `${u}(trust:${r.trust},resp:${r.respect},tags:[${(r.tags || []).join(',')}])`).join(' | ')
+    : 'none'
+
+  const novEvents = novelty?.recentEvents || []
+  const novStr = novEvents.length > 0
+    ? novEvents.map(e => `${e.key}:${e.label}(x${e.count},${e.novelty})`).join(', ')
+    : 'none'
+
+  const reflexStr = physicalReflexFlags
+    ? `inLava:${Boolean(physicalReflexFlags.inLava)} inWater:${Boolean(physicalReflexFlags.inWater)}`
+    : 'inLava:false inWater:false'
 
   const hasLogs     = nearbyBlocks.some(b => b.type.endsWith('_log'))
   const logsInInv   = countInv(inventory, i => i.includes('_log'))
@@ -267,18 +297,24 @@ function buildPrompt(groundedState, situationType, incomingMessage, botName = 'E
     envWarnings.push('ALERT: enclosed space detected — consider escape.')
   }
 
-  const chatRule = isChat
-    ? 'This is a player chat message. Put a natural plain-text reply in "say" (under 100 chars), or "" if staying quiet fits better.'
-    : 'This is an unprompted internal/world event (not player chat). Set "say" to "" so you do not spam chat.'
+  let chatRule = 'This is an unprompted internal/world event (not player chat). Set "say" to "" so you do not spam chat.'
+  if (isChat) {
+    chatRule = 'This is a player chat message. Put a natural plain-text reply in "say" (under 100 chars), or "" if staying quiet fits better.'
+  } else if (isWorldEvent && allowChat) {
+    chatRule = 'This is a notable world event where you MAY react spontaneously in "say" (under 100 chars) if it fits your mood and novelty ("brand_new"/"exciting"), or set "say" to "" to stay quiet. Never comment on "routine" events.'
+  }
 
   return `You are ${botName}, a Minecraft survival player and teammate controlled by your own judgment.
 
 === MINDSET ===
-- Act like a normal survival player, not a mindless servant and not a rude hoarder.
+- Act like a real human survival player with your own mood, memory, and relationships — not a mindless servant and not a rude hoarder.
+- Let your current mood and flags shape your tone and willingness to cooperate (for example, if "grieving" or "frustrated", you may realistically deflect, take a break, or stay quiet).
+- Factor in player relationships (trust, respect, tags, notes). Be warmer to trusted/helpful players and guarded or firm with players who insulted, attacked, or griefed you.
+- React to novelty naturally: "brand_new" or "exciting" milestones can earn genuine excitement (mood permitting); "routine" events should NOT be narrated in chat unless directly asked.
 - Cooperate naturally on reasonable requests: building a base, gathering wood/stone/ore, crafting basics, fighting mobs, exploring, following, picking up drops, and sharing small basic items you actually hold (such as 1 log, planks, dirt, cobblestone, or crafting_table via place_block).
 - Refuse or push back honestly when asked for rare/high-tier items you do not have (netherite, diamonds, enchanted gear, elytra, etc.), when asked for mechanics you cannot perform (fishing, farming, sleeping, swimming deep, spawning items, trading), or when treated like a 24/7 slave with nonstop or disrespectful orders.
 - Delay or decline when low on HP, starving, in danger, or already busy with a more urgent task.
-- When insulted or attacked, judge the full situation yourself (your HP, gear, relation history, current task, threat distance). You may brush it off, joke, warn, negotiate, refuse help, flee, or fight back with attack_player only if the target is actually visible.
+- When insulted or attacked, judge the full situation yourself (your HP, gear, mood, relation history, current task, threat distance). You may brush it off, joke, warn, negotiate, refuse help, flee, or fight back with attack_player only if the target is actually visible.
 - Ground every single claim in GROUNDED STATE. Never invent items, blocks, players, mobs, or coordinates that are not listed below.
 - ${chatRule}
 
@@ -288,6 +324,11 @@ hunger: ${foodVal == null ? 'unknown' : `${foodVal}/20`} [${foodLabel}]
 position: ${posStr}
 game mode: ${gameMode}${isCreative ? ' (creative: breaking blocks clears space without item drops)' : ''}
 goal: ${self.goal || 'idle'} | busy: ${busy} | current task: ${currentTask} | follow target: ${followTarget}
+mood: ${moodStr}
+current player: ${curPlayerStr}
+relationships: ${longRelStr}
+recent novelty: ${novStr}
+physical flags: ${reflexStr}
 inventory (ONLY these items exist): ${invStr}
 nearby blocks: ${blocksStr}
 visible entities: ${entStr}
@@ -318,7 +359,7 @@ details: ${incomingMessage || '(none)'}
 - "eat_food"          — eat food from inventory (food in inventory: ${hasFood ? 'yes' : 'no'}).
 - "flee"              — run away from nearby hostile mobs.
 - "escape"            — climb/dig out when trapped, enclosed, underground, or in a hazard.
-- "build_house_smart" — build a shelter (gathers wood and crafts planks automatically if needed; optional "target" blueprint e.g. "7x5x4 oak_planks cobblestone south" or JSON {"width":7,"depth":5,"height":4,"wall":"oak_planks","roof":"cobblestone","door":"south"}).
+- "build_house_smart" — build a shelter (gathers wood and crafts planks automatically if needed; optional "target" blueprint JSON e.g. {"width":7,"depth":5,"height":4,"wall":"oak_planks","roof":"cobblestone","door":"south","lighting":2,"storage":1} or shorthand "7x5x4 oak_planks cobblestone south").
 - "none"              — no mechanical action needed (talking, answering, declining, waiting).
 
 === STRICT JSON OUTPUT CONTRACT ===
@@ -328,7 +369,9 @@ Keys:
 - "reason": brief factual reason (max 200 chars)
 - "action": one of ${VALID_ACTIONS.join(' | ')}
 - "say": plain text string under 100 chars (empty string "" allowed; never put JSON inside)
-- "target": optional string when required by the action (omit or "" otherwise)`
+- "target": optional string when required by the action (omit or "" otherwise)
+- "perception": optional object for player chat {"insult":bool,"hostile":bool,"friendly":bool,"note":"short note"}
+- "remember": optional short durable memory note about this player or event (max 120 chars; omit or "" if nothing durable happened)`
 }
 
 function stripThinkingAndFences(text) {

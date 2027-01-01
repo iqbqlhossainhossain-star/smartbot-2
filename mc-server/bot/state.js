@@ -131,6 +131,29 @@ function buildGroundedState(bot, state, memory, anger = new Map(), perception = 
   const currentTask = runtime.currentTask ?? state.currentTask ?? null
   const followTarget = state.followTarget || null
 
+  const mood = runtime.moodStore?.getSnapshot?.() || {
+    valence: 0,
+    arousal: 0.25,
+    energy: Math.min(1, Math.max(0, (hp != null ? hp / 20 : 1))),
+    label: 'calm',
+    flags: [],
+  }
+  const relationships = runtime.relationshipStore?.getAllForLLM?.(10) || {}
+  const currentPlayer = runtime.currentPlayerName
+    ? (runtime.relationshipStore?.getForLLM?.(runtime.currentPlayerName) || {
+        username: runtime.currentPlayerName,
+        trust: 0,
+        respect: 0.5,
+        tags: ['new_player'],
+        recentNotes: [],
+      })
+    : null
+  const novelty = runtime.noveltyStore?.getSnapshot?.() || { recentEvents: [] }
+  const physicalReflexFlags = {
+    inLava: Boolean(bot.entity?.isInLava),
+    inWater: Boolean(bot.entity?.isInWater),
+  }
+
   return {
     self: {
       hp,
@@ -163,6 +186,12 @@ function buildGroundedState(bot, state, memory, anger = new Map(), perception = 
     })),
     knownLocations: (memory?.locations || []).slice(-5).map(l => ({ name: l.name, pos: l.pos })),
     environment: envScan,
+    mood,
+    relationships,
+    currentPlayer,
+    novelty,
+    physicalReflexFlags,
+    allowChat: Boolean(runtime.allowChat),
   }
 }
 

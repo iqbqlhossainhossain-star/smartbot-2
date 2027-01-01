@@ -25,6 +25,9 @@ const createLocomotionRecovery       = require('./locomotionRecovery')
 const createDamagePipeline           = require('./damagePipeline')
 const createTasks                    = require('./tasks')
 const createPositionGuard            = require('./positionGuard')
+const { createMoodStore }            = require('./mood')
+const { createRelationshipStore }    = require('./relationships')
+const { createNoveltyStore }         = require('./novelty')
 
 // ── Configuration via env ─────────────────────────────────────────────────────
 const BOT_NAME    = process.env.BOT_NAME    || 'goodkid'
@@ -148,12 +151,13 @@ const LLM_PRIORITY = Object.freeze({
   AUTONOMOUS:    1,
   LOW_HUNGER:    1,
   CHAT:          2,
-  DANGER:        3,
-  DAMAGE:        3,
+  URGENT:        3,
   THREAT:        3,
   LOW_HEALTH:    3,
   SILENT_DAMAGE: 3,
-  URGENT:        3,
+  CRITICAL:      4,
+  DAMAGE:        4,
+  DANGER:        4,
 })
 const MAX_LLM_QUEUE       = 6
 const LLM_LOCK_TIMEOUT_MS = 45_000
@@ -163,7 +167,7 @@ let llmRunning = false
 
 // Degraded-mode state (when all LLM providers fail consecutively)
 const LLM_DEGRADED_THRESHOLD   = 3
-const LLM_DEGRADED_LOG_MS      = 60_000
+const LLM_DEGRADED_LOG_MS      = 30_000
 const LLM_DEGRADED_PROBE_MS    = 60_000
 let llmConsecutiveFailures     = 0
 let llmDegradedMode            = false
@@ -274,11 +278,52 @@ async function pumpLLMQueue() {
   }
 }
 
-function getCurrentGroundedState() {
+const moodStore         = createMoodStore(bot, log)
+const relationshipStore = createRelationshipStore(log)
+const noveltyStore      = createNoveltyStore(log)
+
+function getCurrentGroundedState(currentPlayerName = null, allowChat = false) {
   return buildGroundedState(bot, state, memory, anger, envPerception, {
     taskBusy,
     currentTask: currentTaskContext?.goalName || null,
+    moodStore,
+    relationshipStore,
+    noveltyStore,
+    currentPlayerName,
+    allowChat,
   })
+}
+
+// ── Spontaneous World Events (B3 + B4) ────────────────────────────────────────
+const WORLD_EVENT_COOLDOWN_MS = 20_000
+let lastWorldEventAt = 0
+
+function emitWorldEvent(eventKey, details, { moodEvent = null, moodMeta = {}, priority = LLM_PRIORITY.BACKGROUND, skipLLM = false } = {}) {
+  const nov = noveltyStore.registerEvent(eventKey)
+  if (moodEvent) {
+    moodStore.recordEvent(moodEvent, { ...moodMeta, novelty: nov.novelty })
+  }
+  const mood = moodStore.getSnapshot()
+
+  if (skipLLM) return
+
+  const strongMood = Math.abs(mood.valence) >= 0.65 || mood.arousal >= 0.75
+  // Never send world_event for routine events (novelty <= 0.4) unless mood is strongly elevated/negative.
+  if (nov.novelty <= 0.4 && !strongMood) return
+
+  const now = Date.now()
+  if (now - lastWorldEventAt < WORLD_EVENT_COOLDOWN_MS) return
+  lastWorldEventAt = now
+
+  const allowChat = nov.novelty >= 0.7 || strongMood
+  requestLLMDecision({
+    situation: 'world_event',
+    message: `${details} [event=${eventKey}, novelty=${nov.label} (${nov.novelty}), count=${nov.count}]`,
+    allowChat,
+    priority: nov.novelty >= 0.7 ? LLM_PRIORITY.AUTONOMOUS : priority,
+    dedupeKey: `world_event:${eventKey}`,
+    allowPreempt: false,
+  }).catch(err => log.error('world_event_llm_error', { eventKey, message: err.message }))
 }
 
 // ── Boot ───────────────────────────────────────────────────────────────────────
@@ -536,13 +581,19 @@ function startAngerDecay() {
 
 bot.on('death', () => {
   log.warn('died', { lastGoal: state.goal })
+  const hadGear = (bot.inventory?.items?.() || []).some(i =>
+    i.count >= 64 || /(sword|pickaxe|axe|helmet|chestplate|leggings|boots)/.test(i.name || '')
+  )
   cancelCurrentTask()
   state.followTarget = null
+  if (hadGear) moodStore.recordEvent('lost_gear')
+  emitWorldEvent('died', `You died (previous goal: ${state.goal}).`, { moodEvent: 'died' })
 })
 
 bot.on('respawn', () => {
   log.info('respawned', { pos: safeFloor(bot.entity?.position) })
   damagePipeline?.flushDamageState()
+  emitWorldEvent('respawned', 'You respawned.', { moodEvent: null })
 })
 
 bot.on('forcedMove', () => {
@@ -758,6 +809,7 @@ const tasks = createTasks({
   getLastEnvScan:        () => lastEnvScan,
   getEnvPerception:      () => envPerception,
   getLocomotionRecovery: () => locomotionRecovery,
+  onWorldEvent:          emitWorldEvent,
 })
 
 // ── Cooldowns for Unprompted LLM Situation Routing ───────────────────────────
@@ -896,8 +948,8 @@ function startPerceptionLoop() {
         }).catch(err => log.error('lava_llm_error', { message: err.message }))
 
         if (!taskBusy || criticalHp) {
-          log.warn('lava_reflex', { feetBlock: lastEnvScan.feetBlock, hp: bot.health, criticalHp })
-          locomotionRecovery.runHazardEscape('lava_immobilization', lastEnvScan, 'reflex_lava').catch(() => {})
+          log.warn('physical_reflex', { type: 'lava', feetBlock: lastEnvScan.feetBlock, hp: bot.health, criticalHp })
+          locomotionRecovery.runHazardEscape('lava_immobilization', lastEnvScan, 'physical_reflex_lava').catch(() => {})
         }
       }
     }
@@ -949,11 +1001,12 @@ function startThreatLoop() {
 
     lastThreatAskAt = now
     const dist = Math.round(mob.position.distanceTo(bot.entity.position))
+    const threatLowHp = typeof bot.health === 'number' && bot.health <= 8
     requestLLMDecision({
       situation: 'threat_detected',
       message: `Hostile mob detected: ${mob.name} at ${dist}m. HP ${bot.health}/20, food ${bot.food}/20. Decide how to respond.`,
       allowChat: false,
-      priority: LLM_PRIORITY.THREAT,
+      priority: threatLowHp ? LLM_PRIORITY.CRITICAL : LLM_PRIORITY.THREAT,
       dedupeKey: 'threat_detected',
       allowPreempt: true,
       shouldRun: () => !taskBusy && ['idle', 'exploring'].includes(state.goal),
@@ -1005,11 +1058,12 @@ function startStateLoop() {
     if (typeof bot.health === 'number' && bot.health <= 8 && bot.health > 0) {
       if (now - lastLowHealthAskAt >= LOW_HEALTH_LLM_COOLDOWN_MS) {
         lastLowHealthAskAt = now
+        moodStore.recordEvent('low_hp_food')
         requestLLMDecision({
           situation: 'low_health',
           message: `Health is low (${bot.health.toFixed(1)}/20, food ${bot.food}/20). Decide whether to flee, eat, escape, stop, or keep going.`,
           allowChat: false,
-          priority: LLM_PRIORITY.LOW_HEALTH,
+          priority: bot.health <= 4 ? LLM_PRIORITY.CRITICAL : LLM_PRIORITY.LOW_HEALTH,
           dedupeKey: 'low_health',
           allowPreempt: true,
           shouldRun: () => typeof bot.health === 'number' && bot.health <= 8 && bot.health > 0,
@@ -1020,14 +1074,16 @@ function startStateLoop() {
     // Route low hunger to LLM instead of hardcoding eat_food
     if (typeof bot.food === 'number' && bot.food <= 14 && !taskBusy) {
       const hasFood = tasks.FOOD_PRIORITY.some(f => bot.inventory.items().some(i => i.name === f))
+      const criticalHunger = bot.food <= 6
       const cooldown = hasFood ? LOW_HUNGER_LLM_COOLDOWN_MS : NO_FOOD_LLM_COOLDOWN_MS
       if (now - lastLowHungerAskAt >= cooldown) {
         lastLowHungerAskAt = now
+        if (criticalHunger) moodStore.recordEvent('low_hp_food')
         requestLLMDecision({
           situation: 'low_hunger',
           message: `Hunger is low (${bot.food}/20). Food in inventory: ${hasFood ? 'yes' : 'no'}. Decide what to do.`,
           allowChat: false,
-          priority: LLM_PRIORITY.LOW_HUNGER,
+          priority: criticalHunger ? LLM_PRIORITY.URGENT : LLM_PRIORITY.LOW_HUNGER,
           dedupeKey: 'low_hunger',
           shouldRun: () => !taskBusy && typeof bot.food === 'number' && bot.food <= 14,
         }).catch(err => log.error('low_hunger_llm_error', { message: err.message }))
@@ -1130,7 +1186,7 @@ function startAgentLoop() {
     if (inWater && !taskBusy) {
       // Minimal drowning safety reflex only when oxygen is low; otherwise let LLM decide.
       if (typeof bot.oxygenLevel === 'number' && bot.oxygenLevel < 10) {
-        log.warn('water_reflex', { oxygenLevel: bot.oxygenLevel })
+        log.warn('physical_reflex', { type: 'water_drowning', oxygenLevel: bot.oxygenLevel })
         bot.setControlState('jump', true)
       }
       if (now - lastWaterAskAt >= WATER_LLM_COOLDOWN_MS) {
@@ -1277,16 +1333,23 @@ function formatDamageIncident(inc) {
 
 function handleDamageIncident(incident) {
   if (!incident) return
+  const moodLabel = moodStore.getSnapshot().label
   if (incident.type === 'player' && incident.attackerName) {
-    // Record factual hit history so the LLM remembers repeated attacks (no forced attack)
+    // Record factual hit history and relationship attack tally (no forced attack)
     recordRelationEvent(incident.attackerName, 1, 'hit me')
+    relationshipStore.recordAttack(incident.attackerName, { moodLabel })
+    moodStore.recordEvent('player_damage')
+  } else if (incident.type === 'mob') {
+    moodStore.recordEvent('mob_damage')
+  } else {
+    moodStore.recordEvent('env_damage')
   }
   return requestLLMDecision({
     situation: 'damage_incident',
     message: formatDamageIncident(incident),
     sender: incident.attackerName || null,
     allowChat: false,
-    priority: LLM_PRIORITY.DAMAGE,
+    priority: LLM_PRIORITY.CRITICAL,
     dedupeKey: 'damage_incident',
     allowPreempt: true,
   }).catch(err => log.error('damage_llm_error', { cid: incident.cid, message: err.message }))
@@ -1314,7 +1377,7 @@ async function requestLLMDecision({
       return { skipped: 'aborted', situation }
     }
 
-    const groundedState = getCurrentGroundedState()
+    const groundedState = getCurrentGroundedState(sender, allowChat)
     let result = null
 
     try {
@@ -1342,12 +1405,39 @@ async function requestLLMDecision({
       target: result.target || null,
       reason: result.reason,
       hasSay: Boolean(result.say),
+      ...(result.perception && { perception: result.perception }),
+      ...(result.remember && { remember: result.remember }),
     })
 
     const acted = executeAction(result, sender, groundedState, { allowPreempt })
 
-    // Only emit chat for actual player chat replies AND only if no action was required or it actually executed.
-    const canSay = allowChat && Boolean(result.say) && (result.action === 'none' || acted)
+    // B1/B2/B2b: Record LLM-side social perception, durable notes, and mood shifts
+    const moodLabel = moodStore.getSnapshot().label
+    if (sender && situation === 'player_chat') {
+      const p = result.perception
+      const helped = result.decision === 'accept' && result.action !== 'none' && acted
+      const ignored = !result.say && result.action === 'none'
+      relationshipStore.recordInteraction(sender, {
+        moodLabel,
+        perception: p,
+        remember: result.remember,
+        helped,
+        ignored,
+      })
+      if (p?.insult) moodStore.recordEvent('player_insult')
+      else if (p?.hostile) moodStore.recordEvent('player_hostile')
+      else if (p?.friendly) moodStore.recordEvent('player_friendly')
+    } else if (result.remember) {
+      relationshipStore.recordGlobalNote(result.remember)
+    }
+
+    // A4: Send `say` only when allowChat && result.say AND:
+    //  - decision is reject/delay (refusal/delay message is allowed), OR
+    //  - action is 'none', OR
+    //  - accepted action actually executed (acted === true).
+    const canSay = allowChat && Boolean(result.say) && (
+      result.decision !== 'accept' || result.action === 'none' || acted
+    )
     if (canSay) {
       safeChat(result.say)
     }
@@ -1559,18 +1649,26 @@ function writeExitReason(reason) {
 
 // ── Errors / shutdown ─────────────────────────────────────────────────────────
 
+function flushPersistentStores() {
+  try { moodStore?.flush?.() } catch {}
+  try { relationshipStore?.flush?.() } catch {}
+  try { noveltyStore?.flush?.() } catch {}
+}
+
 bot.on('error', err => {
   log.error('socket_error', { message: err.message })
 })
 bot.on('kicked', reason => {
   const r = typeof reason === 'string' ? reason : JSON.stringify(reason)
   log.fatal('kicked', { reason: r })
+  flushPersistentStores()
   writeExitReason('kicked')
   setTimeout(() => process.exit(0), 200)
 })
 bot.on('end', reason => {
   const r = String(reason)
   log.warn('disconnected', { reason: r })
+  flushPersistentStores()
   const livenessState = liveness?.getState()
   const exitClass = (livenessState === 'LIVE_FATAL' || r === 'disconnect.quitting')
     ? 'entity_desync'
@@ -1581,6 +1679,7 @@ bot.on('end', reason => {
 
 process.on('uncaughtException', err => {
   log.fatal('uncaught_exception', { message: err.message, stack: err.stack })
+  flushPersistentStores()
   writeExitReason('crash')
   setTimeout(() => process.exit(1), 500)
 })

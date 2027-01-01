@@ -15,6 +15,7 @@ const VALID_DECISIONS = ['accept', 'reject', 'delay']
 const MAX_SAY_LEN = 100
 const MAX_REASON_LEN = 200
 const MAX_TARGET_LEN = 80
+const MAX_NOTE_LEN = 120
 
 function sanitizePlainText(text, maxLen) {
   const cleaned = String(text)
@@ -63,7 +64,26 @@ function validateLLMOutput(raw) {
     }
   }
 
-  return { decision, reason, action, say, target }
+  // Optional LLM-side social perception (B2b)
+  let perception = null
+  if (raw.perception && typeof raw.perception === 'object' && !Array.isArray(raw.perception)) {
+    perception = {
+      insult: Boolean(raw.perception.insult),
+      hostile: Boolean(raw.perception.hostile),
+      friendly: Boolean(raw.perception.friendly),
+      note: typeof raw.perception.note === 'string'
+        ? sanitizePlainText(raw.perception.note, MAX_NOTE_LEN)
+        : '',
+    }
+  }
+
+  // Optional durable memory note (B2)
+  let remember = ''
+  if (typeof raw.remember === 'string') {
+    remember = sanitizePlainText(raw.remember, MAX_NOTE_LEN)
+  }
+
+  return { decision, reason, action, say, target, perception, remember }
 }
 
 module.exports = {
